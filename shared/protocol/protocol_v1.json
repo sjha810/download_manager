@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FluxDM Native Messaging Protocol v1.0",
+  "version": "1.0",
+  "description": "Versioned request/response envelope for desktop-extension communication over Native Messaging and optional localhost fallback.",
+  "message_types": {
+    "ping": {
+      "direction": "extension->desktop",
+      "requires_auth": false,
+      "payload": {}
+    },
+    "pair_request": {
+      "direction": "extension->desktop",
+      "requires_auth": false,
+      "payload": {
+        "browser_name": "chrome|edge|firefox|brave|chromium",
+        "extension_id": "string",
+        "extension_version": "string",
+        "pairing_code": "string (6-16 chars)"
+      }
+    },
+    "get_status": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {}
+    },
+    "add_download": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {
+        "url": "https?://...",
+        "filename": "optional sanitized string",
+        "mime_type": "optional string",
+        "file_size": "optional integer >= 0",
+        "referer": "optional https?://...",
+        "source_page": "optional https?://...",
+        "category": "optional string",
+        "destination": "optional string",
+        "browser_name": "chrome|edge|firefox|brave|chromium",
+        "headers": "optional whitelisted safe headers object"
+      }
+    },
+    "add_batch": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {
+        "items": "array of add_download payloads (max 100)",
+        "browser_name": "chrome|edge|firefox|brave|chromium"
+      }
+    },
+    "pause_download": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {
+        "download_id": "integer"
+      }
+    },
+    "resume_download": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {
+        "download_id": "integer"
+      }
+    },
+    "retry_transfer": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {
+        "transfer_id": "integer"
+      }
+    },
+    "list_recent": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {
+        "limit": "integer (1..50)"
+      }
+    },
+    "open_desktop": {
+      "direction": "extension->desktop",
+      "requires_auth": true,
+      "payload": {}
+    }
+  }
+}

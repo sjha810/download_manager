@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FluxDM Companion</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body class="theme-dark">
+  <div class="ambient-glow" aria-hidden="true"></div>
+  <main class="shell">
+    <header class="header glass-card">
+      <div class="brand">
+        <img src="../assets/icon-32.png" alt="FluxDM logo" class="logo" />
+        <div class="brand-meta">
+          <h1>FluxDM</h1>
+          <span id="conn-badge" class="badge badge-warn" role="status" aria-live="polite">Checking...</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-open-desktop" class="btn-icon" type="button" title="Open Desktop Manager" aria-label="Open Desktop Manager">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
+          </svg>
+          <span>Desktop</span>
+        </button>
+        <button id="btn-theme" class="btn-icon" type="button" title="Toggle Dark/Light Glass" aria-label="Toggle Theme">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+        <button id="btn-settings" class="btn-icon" type="button" title="Extension Settings" aria-label="Open Extension Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <section id="pairing-card" class="glass-card hidden" aria-labelledby="pairing-title">
+      <h2 id="pairing-title">Pair with FluxDM Desktop</h2>
+      <p class="muted">Enter the pairing code shown in FluxDM &gt; Browser Integration.</p>
+      <div class="row">
+        <label for="pairing-code" class="sr-only">Pairing code</label>
+        <input id="pairing-code" type="text" placeholder="XXXX-XXXX" maxlength="16" autocomplete="one-time-code" />
+        <button id="btn-pair" class="btn-primary" type="button">Pair</button>
+      </div>
+      <p id="pairing-msg" class="error-text" role="alert"></p>
+    </section>
+
+    <section id="troubleshoot-card" class="glass-card hidden" aria-labelledby="trouble-title">
+      <h2 id="trouble-title">Connection Troubleshooting</h2>
+      <p id="troubleshoot-text" class="muted"></p>
+      <ul class="tips">
+        <li>Ensure FluxDM Desktop is running on your computer.</li>
+        <li>Open Browser Integration in FluxDM and click Install Integration.</li>
+        <li>Confirm your Extension ID matches the registered manifest origin.</li>
+      </ul>
+      <button id="btn-retry-conn" class="btn-secondary" type="button">Re-check Connection</button>
+    </section>
+
+    <section id="pending-prompts" class="glass-card hidden" aria-labelledby="pending-title">
+      <h2 id="pending-title">Pending Download Confirmation</h2>
+      <div id="prompt-list"></div>
+    </section>
+
+    <section class="glass-card">
+      <div class="stats-strip">
+        <div class="stat-pill">
+          <span class="stat-label">Active</span>
+          <strong id="stat-active" class="mono">0</strong>
+        </div>
+        <div class="stat-pill">
+          <span class="stat-label">Pending</span>
+          <strong id="stat-pending" class="mono">0</strong>
+        </div>
+        <button id="btn-cycle-mode" class="stat-pill stat-pill-btn" type="button" title="Click to switch interception mode">
+          <span class="stat-label">Mode</span>
+          <strong id="stat-mode" class="mono">ask</strong>
+        </button>
+      </div>
+
+      <div class="speed-strip">
+        <label for="speed-limit" class="stat-label">Desktop Speed Limit</label>
+        <select id="speed-limit" class="compact-select">
+          <option value="0">Unlimited</option>
+          <option value="10240">10 MB/s</option>
+          <option value="5120">5 MB/s</option>
+          <option value="1024">1 MB/s</option>
+          <option value="512">512 KB/s</option>
+          <option value="256">256 KB/s</option>
+        </select>
+      </div>
+
+      <div class="tabs-bar" role="tablist" aria-label="Download input mode">
+        <button id="tab-btn-single" class="tab-btn active" type="button" role="tab" aria-selected="true">Single URL</button>
+        <button id="tab-btn-batch" class="tab-btn" type="button" role="tab" aria-selected="false">Batch URLs</button>
+      </div>
+
+      <div id="panel-single" class="quick-form">
+        <div class="row">
+          <label for="quick-url" class="sr-only">Download URL</label>
+          <input id="quick-url" type="url" placeholder="Paste HTTP/HTTPS URL to send to FluxDM..." />
+          <button id="btn-probe" class="btn-secondary" type="button" title="Inspect remote size & resume support">Inspect</button>
+        </div>
+        <p id="probe-info" class="probe-pill hidden" role="status"></p>
+        <div class="row">
+          <label for="quick-filename" class="sr-only">Optional filename</label>
+          <input id="quick-filename" type="text" placeholder="Filename (optional)" />
+          <label for="quick-category" class="sr-only">Category</label>
+          <select id="quick-category">
+            <option value="Auto">Auto</option>
+            <option value="Documents">Documents</option>
+            <option value="Images">Images</option>
+            <option value="Videos">Videos</option>
+            <option value="Music">Music</option>
+            <option value="Archives">Archives</option>
+            <option value="Software">Software</option>
+            <option value="Other">Other</option>
+          </select>
+          <button id="btn-send-url" class="btn-primary" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>Send</span>
+          </button>
+        </div>
+        <div class="row secondary-row">
+          <label for="quick-dest" class="sr-only">Custom folder</label>
+          <input id="quick-dest" type="text" placeholder="Custom destination folder (optional)" />
+        </div>
+      </div>
+
+      <div id="panel-batch" class="quick-form hidden">
+        <label for="batch-urls" class="sr-only">Batch URLs</label>
+        <textarea id="batch-urls" rows="4" placeholder="Paste multiple HTTP/HTTPS URLs or mixed text..."></textarea>
+        <div class="row">
+          <button id="btn-grab-tab" class="btn-secondary" type="button" title="Scan links from the active webpage">Grab Tab Links</button>
+          <button id="btn-extract-urls" class="btn-secondary" type="button">Extract URLs</button>
+          <select id="batch-category">
+            <option value="Auto">Auto</option>
+            <option value="Documents">Documents</option>
+            <option value="Images">Images</option>
+            <option value="Videos">Videos</option>
+            <option value="Music">Music</option>
+            <option value="Archives">Archives</option>
+            <option value="Software">Software</option>
+            <option value="Other">Other</option>
+          </select>
+          <button id="btn-send-batch-list" class="btn-primary" type="button">Send All</button>
+        </div>
+      </div>
+
+      <p id="quick-feedback" class="muted" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="glass-card">
+      <div class="section-header">
+        <h2>Recent Downloads &amp; Transfers</h2>
+        <button id="btn-refresh" class="btn-link" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+          </svg>
+          <span>Refresh</span>
+        </button>
+      </div>
+      <div id="recent-list" class="list"></div>
+    </section>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

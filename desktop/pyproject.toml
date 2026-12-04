@@ -1,0 +1,41 @@
+[project]
+name = "fluxdm-desktop"
+version = "1.0.0"
+description = "FluxDM - Professional Desktop Download Manager"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v --tb=short --basetemp=.pytest_tmp"
+
+[tool.coverage.run]
+source = ["config", "domain", "infrastructure", "core", "services", "modules", "native_host", "app"]
+omit = ["tests/*", "migrations/*", "ui/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["."]
+exclude = [".venv", "migrations/versions", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "S"]
+ignore = ["S101", "S311", "S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = false
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+ignore_missing_imports = true
+exclude = ["^\\.venv/", "^migrations/", "^build/", "^dist/"]

@@ -1,0 +1,15 @@
+# Runtime dependencies
+ttkbootstrap>=1.10.1,<2.0.0
+pillow>=10.4.0,<13.0.0
+httpx>=0.27.2,<1.0.0
+sqlalchemy>=2.0.36,<3.0.0
+alembic>=1.14.0,<2.0.0
+psutil>=6.1.0,<8.0.0
+pystray>=0.19.5,<1.0.0
+
+# Development, testing & packaging
+pytest>=8.3.0,<10.0.0
+pytest-cov>=6.0.0,<8.0.0
+ruff>=0.8.0,<1.0.0
+mypy>=1.13.0,<2.0.0
+pyinstaller>=6.11.0,<7.0.0
