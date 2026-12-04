@@ -305,6 +305,26 @@ def _draw_icon(name: str, color_hex: str, size: int = 22) -> ImageTk.PhotoImage:
         slat_bot = hi - span * 0.16
         d.line([(mid - span * 0.12, slat_top), (mid - span * 0.12, slat_bot)], fill=c, width=thin)
         d.line([(mid + span * 0.12, slat_top), (mid + span * 0.12, slat_bot)], fill=c, width=thin)
+    elif name == "xray":
+        lens_r = span * 0.32
+        cx = pad + lens_r + span * 0.04
+        cy = pad + lens_r + span * 0.04
+        d.ellipse([cx - lens_r, cy - lens_r, cx + lens_r, cy + lens_r], outline=c, width=w)
+        d.line([(cx - lens_r * 0.45, cy), (cx + lens_r * 0.45, cy)], fill=c, width=thin)
+        d.line([(cx, cy - lens_r * 0.45), (cx, cy + lens_r * 0.45)], fill=c, width=thin)
+        d.line([(cx + lens_r * 0.72, cy + lens_r * 0.72), (hi, hi)], fill=c, width=w + 2)
+    elif name == "autopilot":
+        d.polygon(
+            [
+                (mid + span * 0.06, pad),
+                (pad + span * 0.14, mid + span * 0.05),
+                (mid + span * 0.02, mid + span * 0.05),
+                (mid - span * 0.08, hi),
+                (hi - span * 0.12, mid - span * 0.06),
+                (mid - span * 0.02, mid - span * 0.06),
+            ],
+            fill=c,
+        )
     else:
         d.line([(mid, pad), (mid, hi - span * 0.16)], fill=c, width=w)
         d.polygon(
@@ -351,6 +371,8 @@ class IconPack:
         "shield",
         "grab",
         "retry",
+        "xray",
+        "autopilot",
     )
 
     def __init__(

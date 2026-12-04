@@ -153,7 +153,11 @@ async function handleProbeUrl(): Promise<void> {
       ? formatBytes(info.file_size)
       : "Unknown size";
   const resumeTxt = info.accept_ranges ? "Resume OK" : "Single stream";
-  probePill.textContent = `${info.filename} • ${sizeTxt} • ${resumeTxt} • ${info.category}`;
+  const magicTxt = info.magic_type ? ` • ${info.magic_type}` : "";
+  const riskTxt = info.risk_level && info.risk_level !== "SAFE" ? ` • [${info.risk_level}]` : "";
+  const warnTxt =
+    info.warnings && info.warnings.length > 0 ? ` — ${info.warnings[0]}` : "";
+  probePill.textContent = `${info.filename} • ${sizeTxt} • ${resumeTxt} • ${info.category}${magicTxt}${riskTxt}${warnTxt}`;
 
   const fnInput = el<HTMLInputElement>("quick-filename");
   if (!fnInput.value.trim() && info.filename) {

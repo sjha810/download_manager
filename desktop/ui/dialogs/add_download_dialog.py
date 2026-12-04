@@ -12,6 +12,8 @@ from typing import Any
 
 from domain.enums import RecurrenceType
 from services.download_service import DownloadService
+from ui.dialogs.mirror_race_dialog import MirrorRaceDialog
+from ui.dialogs.remote_zip_dialog import RemoteZipXRayDialog
 from ui.formatting import format_bytes
 from ui.themes.theme_manager import ThemeManager
 
@@ -42,6 +44,7 @@ class AddDownloadDialog(tk.Toplevel):
         self._svc = download_service
         self._on_added = on_added
         self._video_mode = video_mode
+        self._theme_manager = theme_manager
         self._probing = False
 
         nb = ttk.Notebook(self)
@@ -75,6 +78,12 @@ class AddDownloadDialog(tk.Toplevel):
             url_row, text="Inspect URL", command=self._inspect_url, style="GlassTool.TButton"
         )
         self._probe_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(
+            url_row, text="X-Ray ZIP", command=self._open_zip_xray, style="GlassTool.TButton"
+        ).pack(side="left", padx=(6, 0))
+        ttk.Button(
+            url_row, text="Mirror Race", command=self._open_mirror_race, style="GlassTool.TButton"
+        ).pack(side="left", padx=(6, 0))
 
         self.probe_status_var = tk.StringVar(
             value="Tip: Click 'Inspect URL' to preview file size & resume support before starting."
@@ -168,8 +177,19 @@ class AddDownloadDialog(tk.Toplevel):
         ttk.Label(frame, text="Expected SHA-256 / MD5 (optional):").grid(
             row=13, column=0, sticky="w", pady=4
         )
+        hash_wrap = ttk.Frame(frame)
+        hash_wrap.grid(row=13, column=1, sticky="ew", pady=4)
         self.checksum_var = tk.StringVar()
-        ttk.Entry(frame, textvariable=self.checksum_var).grid(row=13, column=1, sticky="ew", pady=4)
+        ttk.Entry(hash_wrap, textvariable=self.checksum_var).pack(
+            side="left", fill="x", expand=True
+        )
+        self._sidecar_btn = ttk.Button(
+            hash_wrap,
+            text="Find .sha256",
+            command=self._find_sidecar_checksum,
+            style="GlassTool.TButton",
+        )
+        self._sidecar_btn.pack(side="left", padx=(6, 0))
 
         btn_row = ttk.Frame(frame)
         btn_row.grid(row=14, column=0, columnspan=2, sticky="e", pady=(14, 0))
@@ -295,15 +315,72 @@ class AddDownloadDialog(tk.Toplevel):
                 else "Unknown"
             )
             res_txt = "Yes" if info.get("accept_ranges") else "No"
-            ctype = info.get("content_type") or "unknown"
-            self.probe_status_var.set(
+            magic = info.get("magic_type") or info.get("content_type") or "unknown"
+            risk = info.get("risk_level") or "SAFE"
+            warnings = info.get("warnings") or []
+            status_msg = (
                 f"Detected: {info['filename']}  |  Size: {size_txt}  |  "
-                f"Resume: {res_txt}  |  {ctype}"
+                f"Resume: {res_txt}  |  Magic: {magic}  |  Audit: {risk}"
             )
+            if warnings:
+                status_msg += f" — {warnings[0]}"
+            self.probe_status_var.set(status_msg)
             if not self.filename_var.get().strip():
                 self.filename_var.set(str(info["filename"]))
             if self.category_var.get() == "Auto" and info.get("category"):
                 self.category_var.set(str(info["category"]))
+
+    def _open_zip_xray(self) -> None:
+        RemoteZipXRayDialog(
+            self,
+            self._svc,
+            initial_url=self.url_var.get().strip(),
+            theme_manager=self._theme_manager,
+        )
+
+    def _open_mirror_race(self) -> None:
+        MirrorRaceDialog(
+            self,
+            self._svc,
+            initial_url=self.url_var.get().strip(),
+            on_select_url=lambda chosen: self.url_var.set(chosen),
+            theme_manager=self._theme_manager,
+        )
+
+    def _find_sidecar_checksum(self) -> None:
+        url = self.url_var.get().strip()
+        if not url:
+            return
+        self._sidecar_btn.configure(state="disabled")
+        self.probe_status_var.set("Checking origin for .sha256 / SHA256SUMS sidecar...")
+        fname = self.filename_var.get().strip() or None
+
+        def _worker() -> None:
+            try:
+                match = self._svc.discover_sidecar_checksum(url, filename=fname)
+                with contextlib.suppress(tk.TclError):
+                    self.after(0, self._on_sidecar_found, match, None)
+            except Exception as exc:
+                err_msg = str(exc)
+                with contextlib.suppress(tk.TclError):
+                    self.after(0, self._on_sidecar_found, None, err_msg)
+
+        threading.Thread(target=_worker, name="fluxdm-sidecar-hash", daemon=True).start()
+
+    def _on_sidecar_found(self, match: object | None, err: str | None) -> None:
+        with contextlib.suppress(tk.TclError):
+            self._sidecar_btn.configure(state="normal")
+            if err is not None:
+                self.probe_status_var.set(f"Sidecar probe error: {err}")
+                return
+            if match is None:
+                self.probe_status_var.set("No .sha256 / SHA256SUMS / .md5 sidecar found.")
+                return
+            algo = getattr(match, "algorithm", "sha256")
+            digest = getattr(match, "digest", "")
+            src = getattr(match, "source_url", "")
+            self.checksum_var.set(digest)
+            self.probe_status_var.set(f"Auto-bound {algo.upper()} from sidecar: {src}")
 
     def _browse_folder(self) -> None:
         chosen = filedialog.askdirectory(parent=self)

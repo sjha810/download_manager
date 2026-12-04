@@ -21,7 +21,10 @@ from modules.browser_integration.manager import BrowserIntegrationManager
 from services.download_service import DownloadService
 from services.settings_service import SettingsService
 from ui.dialogs.add_download_dialog import AddDownloadDialog
+from ui.dialogs.autopilot_dialog import AutoPilotDialog
+from ui.dialogs.flight_recorder_dialog import FlightRecorderDialog
 from ui.dialogs.link_grabber_dialog import LinkGrabberDialog
+from ui.dialogs.remote_zip_dialog import RemoteZipXRayDialog
 from ui.formatting import format_bytes, format_speed
 from ui.themes.icons import IconPack
 from ui.themes.theme_manager import ThemeManager
@@ -181,6 +184,7 @@ class MainWindow:
         _tbtn("add", "Add URL", self.open_add_dialog, primary=True)
         _tbtn("video", "Video / HLS", lambda: self.open_add_dialog(video_mode=True))
         _tbtn("grab", "Site Grabber", self.open_link_grabber)
+        _tbtn("xray", "X-Ray ZIP", self.open_zip_xray)
         _tbtn("paste", "Paste", self.paste_url_download)
         _tbtn("resume", "Resume", self.resume_selected)
         _tbtn("pause", "Pause", self.pause_selected)
@@ -215,6 +219,7 @@ class MainWindow:
             on_open_categories=self.open_categories,
             on_open_browser_integration=self.open_browser_integration,
             on_open_settings=self.open_settings,
+            on_open_autopilot=self.open_autopilot,
             on_toggle_mode=self.toggle_sidebar,
         )
         self.sidebar.pack(side="left", fill="y")
@@ -884,9 +889,18 @@ class MainWindow:
                     label="Extract ZIP Archive",
                     command=lambda: self._extract_selected_archive(dl_id),
                 )
+            elif dl.status in (DownloadStatus.PAUSED, DownloadStatus.FAILED, DownloadStatus.QUEUED):
+                menu.add_command(
+                    label="Hot-Swap Source URL (Resume)...",
+                    command=lambda: self._hot_swap_item_url(dl_id),
+                )
             menu.add_command(
                 label="Set Item Speed Limit...",
                 command=lambda: self._set_item_speed_limit(dl_id),
+            )
+            menu.add_command(
+                label="Flight Recorder & Diagnosis...",
+                command=lambda: self.open_flight_recorder(dl_id),
             )
             menu.add_command(label="Rename...", command=lambda: self._rename_item(dl_id))
             menu.add_command(label="Copy URL", command=lambda: self._copy_text(dl.url))
@@ -934,6 +948,39 @@ class MainWindow:
             on_added=self.refresh_downloads,
             theme_manager=self._theme_mgr,
         )
+
+    def open_zip_xray(self, *, initial_url: str = "") -> None:
+        RemoteZipXRayDialog(
+            self.root,
+            self._svc,
+            initial_url=initial_url,
+            theme_manager=self._theme_mgr,
+        )
+
+    def open_autopilot(self) -> None:
+        AutoPilotDialog(self.root, self._svc, theme_manager=self._theme_mgr)
+
+    def open_flight_recorder(self, download_id: int) -> None:
+        FlightRecorderDialog(self.root, self._svc, download_id, theme_manager=self._theme_mgr)
+
+    def _hot_swap_item_url(self, download_id: int) -> None:
+        dl = self._svc.get_download(download_id)
+        if dl is None:
+            return
+        new_url = simpledialog.askstring(
+            "Hot-Swap Expired / Mirror URL",
+            "Enter compatible replacement URL (preserves downloaded segments):",
+            initialvalue=dl.url,
+            parent=self.root,
+        )
+        if not new_url or not new_url.strip():
+            return
+        try:
+            self._svc.hot_swap_url(download_id, new_url.strip())
+            self._status_text_var.set(f"Hot-swapped URL for #{download_id}; resuming.")
+            self.refresh_downloads()
+        except Exception as exc:
+            messagebox.showerror("Hot-Swap Rejected", str(exc), parent=self.root)
 
     def _retry_failed(self) -> None:
         retried = self._svc.retry_all_failed()

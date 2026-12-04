@@ -22,6 +22,7 @@ from urllib.parse import urljoin
 
 from core.download_engine import EngineSettings
 from core.download_manager import DownloadManager
+from core.flight_recorder import FlightRecorder, FlightReport
 from core.queue_manager import QueueManager
 from core.scheduler import SchedulerService
 from domain.entities import (
@@ -39,6 +40,7 @@ from infrastructure.database.repositories import (
     DownloadRepository,
     QueueRepository,
     ScheduleRepository,
+    SettingsRepository,
 )
 from infrastructure.database.session import DatabaseManager
 from infrastructure.http_client import (
@@ -56,8 +58,27 @@ from infrastructure.security import (
     validate_destination_path,
     validate_download_url,
 )
+from modules.autopilot import AutoPilotEngine
 from modules.categories.manager import CategoryManager
 from modules.video_download.extractor import MediaInspectionResult, VideoDownloadModule
+from modules.xray import (
+    MirrorBenchmarkResult,
+    RemoteZipEntry,
+    RemoteZipReport,
+    SidecarChecksumMatch,
+    audit_file_bytes,
+    benchmark_mirrors,
+    fetch_head_bytes,
+)
+from modules.xray import (
+    discover_sidecar_checksum as _discover_sidecar_checksum,
+)
+from modules.xray import (
+    extract_remote_zip_entry as _extract_remote_zip_entry,
+)
+from modules.xray import (
+    inspect_remote_zip as _inspect_remote_zip,
+)
 from services.settings_service import SettingsService
 
 logger = logging.getLogger(__name__)
@@ -115,6 +136,9 @@ class DownloadService:
         )
         self._notified_terminal: set[tuple[int, str]] = set()
         self._expected_checksums: dict[int, str] = {}
+        self._auto_extract_ids: set[int] = set()
+        self._autopilot = AutoPilotEngine(SettingsRepository(db))
+        self._flight_recorder = FlightRecorder()
         self._lock = threading.Lock()
 
     @property
@@ -136,6 +160,14 @@ class DownloadService:
     @property
     def video_module(self) -> VideoDownloadModule:
         return self._video_module
+
+    @property
+    def autopilot(self) -> AutoPilotEngine:
+        return self._autopilot
+
+    @property
+    def flight_recorder(self) -> FlightRecorder:
+        return self._flight_recorder
 
     @property
     def global_bandwidth_limit_kbps(self) -> int:
@@ -224,9 +256,19 @@ class DownloadService:
                 f"File already exists and duplicate policy is 'skip': {target_path}"
             )
 
+        ap_eval = self._autopilot.evaluate(url=validated_url, filename=resolved_path.name)
+        eff_queue = queue_name or ap_eval.target_queue
+        eff_priority = priority + ap_eval.priority_boost
+        eff_limit = (
+            bandwidth_limit_kbps
+            if bandwidth_limit_kbps > 0
+            else (ap_eval.bandwidth_limit_kbps or 0)
+        )
+        eff_start = start_immediately and not ap_eval.pause_for_review
+
         target_queue: QueueEntity = (
-            self._queue_repo.get_or_create(queue_name, max_concurrent=cfg.max_concurrent_downloads)
-            if queue_name
+            self._queue_repo.get_or_create(eff_queue, max_concurrent=cfg.max_concurrent_downloads)
+            if eff_queue
             else self._default_queue
         )
         assert target_queue.id is not None
@@ -240,20 +282,35 @@ class DownloadService:
                 url=validated_url,
                 filename=resolved_path.name,
                 save_path=str(resolved_path),
-                status=DownloadStatus.QUEUED if start_immediately else DownloadStatus.PAUSED,
+                status=DownloadStatus.QUEUED if eff_start else DownloadStatus.PAUSED,
                 category_id=category.id,
                 category_name=category.name,
                 queue_id=target_queue.id,
                 queue_position=next_pos,
-                priority=priority,
+                priority=eff_priority,
                 mime_type=mime_type,
                 referer=referer,
-                bandwidth_limit_kbps=max(0, bandwidth_limit_kbps),
+                bandwidth_limit_kbps=max(0, eff_limit),
                 is_video=is_video,
             )
         )
+        if entity.id is not None:
+            if ap_eval.auto_extract_zip:
+                with self._lock:
+                    self._auto_extract_ids.add(entity.id)
+            rule_note = (
+                f" | Auto-Pilot rules: {', '.join(ap_eval.matched_rule_names)}"
+                if ap_eval.matched_rule_names
+                else ""
+            )
+            self._flight_recorder.record(
+                entity.id,
+                "created",
+                f"Added '{entity.filename}' (queue={target_queue.name}, "
+                f"priority={eff_priority}, cap={eff_limit} KB/s){rule_note}",
+            )
         self._push_ui_event(UiEvent(kind="refresh", payload=entity.id))
-        if start_immediately and entity.id is not None:
+        if eff_start and entity.id is not None:
             self._dl_mgr.start_download(entity.id, extra_headers=extra_headers)
         return entity
 
@@ -664,17 +721,30 @@ class DownloadService:
         return limit
 
     def probe_url(self, url: str) -> dict[str, Any]:
-        """Validate URL and fetch remote metadata (size, filename, resume capability, category)."""
+        """Validate URL, fetch metadata, and run pre-flight magic-byte forensics."""
         cfg = self._settings.config
         validated = validate_download_url(
             url, allow_private_network=cfg.allow_private_network_urls
         )
-        probe = probe_download_url(validated, self._build_http_config())
+        http_cfg = self._build_http_config()
+        probe = probe_download_url(validated, http_cfg)
         fname = sanitize_filename(
             probe.suggested_filename or derive_filename_from_url(probe.final_url),
             fallback="download.bin",
         )
         cat = self._categories.detect_category(fname, probe.content_type)
+        head_bytes = b""
+        try:
+            head_bytes = fetch_head_bytes(probe.final_url, http_cfg, num_bytes=64)
+        except Exception as exc:
+            logger.debug("Pre-flight head byte read skipped for %s: %s", probe.final_url, exc)
+
+        audit = audit_file_bytes(
+            head_bytes,
+            filename=fname,
+            final_url=probe.final_url,
+            content_type=probe.content_type,
+        )
         return {
             "final_url": probe.final_url,
             "filename": fname,
@@ -683,7 +753,125 @@ class DownloadService:
             "accept_ranges": probe.accept_ranges,
             "category": cat.name,
             "etag": probe.etag,
+            "magic_type": audit.magic_type,
+            "risk_level": audit.risk_level,
+            "is_remote_zip": audit.is_remote_zip and probe.accept_ranges,
+            "warnings": list(audit.warnings),
         }
+
+    def inspect_remote_zip(
+        self, url: str, *, extra_headers: dict[str, str] | None = None
+    ) -> RemoteZipReport:
+        """Inspect remote ZIP entries & security risks using Range tail reads."""
+        return _inspect_remote_zip(url, self._build_http_config(), extra_headers=extra_headers)
+
+    def extract_remote_zip_entry(
+        self,
+        report: RemoteZipReport,
+        entry: RemoteZipEntry,
+        *,
+        dest_dir: Path | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[Path, int]:
+        """Download and verify ONLY one selected entry from a remote ZIP archive."""
+        target_dir = dest_dir or Path(self._settings.config.default_download_dir)
+        return _extract_remote_zip_entry(
+            report.final_url,
+            entry,
+            report.total_archive_size,
+            target_dir,
+            self._build_http_config(),
+            extra_headers=extra_headers,
+        )
+
+    def hot_swap_url(
+        self, download_id: int, new_url: str, *, start_immediately: bool = True
+    ) -> DownloadEntity:
+        """Replace an expired/slow URL with a verified compatible mirror, keeping progress."""
+        dl = self._dl_repo.get(download_id)
+        if dl is None:
+            raise DownloadError(f"Download #{download_id} was not found.")
+        if self._dl_mgr.engine.is_running(download_id):
+            raise ValidationError("Pause the download before hot-swapping its source URL.")
+        if dl.status in (DownloadStatus.COMPLETED, DownloadStatus.TRASHED):
+            raise ValidationError("Completed or trashed downloads cannot hot-swap URLs.")
+
+        cfg = self._settings.config
+        validated = validate_download_url(
+            new_url, allow_private_network=cfg.allow_private_network_urls
+        )
+        http_cfg = self._build_http_config()
+        probe = probe_download_url(validated, http_cfg)
+
+        if (
+            dl.file_size > 0
+            and probe.content_length is not None
+            and probe.content_length != dl.file_size
+        ):
+            raise ValidationError(
+                f"Mirror file size mismatch: expected {dl.file_size} bytes, "
+                f"mirror reported {probe.content_length} bytes."
+            )
+        if dl.downloaded_size > 0 and not probe.accept_ranges:
+            raise ValidationError(
+                "Replacement URL does not support HTTP byte-range resume."
+            )
+
+        # Verify byte-0 fingerprint against local segment 0 if partial data exists
+        if dl.segments:
+            seg0 = min(dl.segments, key=lambda s: s.segment_index)
+            seg0_path = Path(seg0.temporary_file)
+            if seg0.start_byte == 0 and seg0_path.is_file() and seg0_path.stat().st_size >= 64:
+                with seg0_path.open("rb") as fh:
+                    local_head = fh.read(64)
+                remote_head = fetch_head_bytes(probe.final_url, http_cfg, num_bytes=len(local_head))
+                if remote_head != local_head:
+                    raise ValidationError(
+                        "Mirror content mismatch: leading bytes differ from local partial segment."
+                    )
+
+        self._dl_repo.update_fields(
+            download_id,
+            url=probe.final_url,
+            etag=probe.etag,
+            last_modified=probe.last_modified,
+            error_message=None,
+            status=DownloadStatus.PAUSED,
+            retry_count=0,
+        )
+        self._flight_recorder.record(
+            download_id, "hot_swap", f"Verified mirror swap -> {probe.final_url}"
+        )
+        if start_immediately:
+            self._dl_mgr.resume_download(download_id)
+        updated = self._dl_repo.get(download_id)
+        assert updated is not None
+        self._push_ui_event(UiEvent(kind="refresh", payload=download_id))
+        return updated
+
+    def benchmark_mirrors(self, urls: list[str]) -> list[MirrorBenchmarkResult]:
+        """Benchmark candidate mirror URLs concurrently, verifying byte parity."""
+        return benchmark_mirrors(urls, self._build_http_config())
+
+    def discover_sidecar_checksum(
+        self, url: str, *, filename: str | None = None
+    ) -> SidecarChecksumMatch | None:
+        """Probe origin sidecar checksum files (.sha256, SHA256SUMS, .md5)."""
+        return _discover_sidecar_checksum(url, self._build_http_config(), filename=filename)
+
+    def get_flight_report(self, download_id: int) -> FlightReport:
+        """Return black-box Flight Recorder telemetry and diagnosis for a download."""
+        dl = self._dl_repo.get(download_id)
+        if dl is None:
+            raise DownloadError(f"Download #{download_id} was not found.")
+        return self._flight_recorder.build_report(dl)
+
+    def export_flight_report(self, download_id: int, out_path: Path) -> Path:
+        """Export Flight Recorder telemetry report to JSON."""
+        dl = self._dl_repo.get(download_id)
+        if dl is None:
+            raise DownloadError(f"Download #{download_id} was not found.")
+        return self._flight_recorder.export_json(dl, out_path)
 
     def verify_download_checksum(
         self, download_id: int, expected_hash: str | None = None
@@ -808,6 +996,9 @@ class DownloadService:
         )
 
     def _on_engine_progress(self, snapshot: ProgressSnapshot) -> None:
+        self._flight_recorder.observe_progress(
+            snapshot.download_id, snapshot.status.value, snapshot.speed_bps
+        )
         self._push_ui_event(UiEvent(kind="progress", payload=snapshot))
         cfg = self._settings.config
         if snapshot.status in (DownloadStatus.COMPLETED, DownloadStatus.FAILED):
@@ -826,6 +1017,8 @@ class DownloadService:
                     )
                 with self._lock:
                     expected = self._expected_checksums.pop(snapshot.download_id, None)
+                    rule_auto_extract = snapshot.download_id in self._auto_extract_ids
+                    self._auto_extract_ids.discard(snapshot.download_id)
                 if expected:
                     threading.Thread(
                         target=self._run_post_verify,
@@ -834,7 +1027,7 @@ class DownloadService:
                         daemon=True,
                     ).start()
                 if (
-                    cfg.auto_extract_archives
+                    (cfg.auto_extract_archives or rule_auto_extract)
                     and dl is not None
                     and dl.save_path.lower().endswith(".zip")
                 ):

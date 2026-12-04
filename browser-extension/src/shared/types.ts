@@ -33,6 +33,10 @@ export interface ProbeUrlResult {
   content_type: string;
   accept_ranges: boolean;
   category: string;
+  magic_type?: string;
+  risk_level?: "SAFE" | "CAUTION" | "HIGH_RISK" | string;
+  is_remote_zip?: boolean;
+  warnings?: string[];
 }
 
 export interface ProtocolRequest<T = Record<string, unknown>> {

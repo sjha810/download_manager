@@ -43,6 +43,7 @@ class SidebarNav(ttk.Frame):
         on_open_categories: Callable[[], None],
         on_open_browser_integration: Callable[[], None],
         on_open_settings: Callable[[], None],
+        on_open_autopilot: Callable[[], None] | None = None,
         on_toggle_mode: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, width=self.FULL_WIDTH, style="GlassSidebar.TFrame")
@@ -125,12 +126,17 @@ class SidebarNav(ttk.Frame):
         )
         self._tools_lbl.pack(anchor="w", padx=6, pady=(0, 6))
 
-        for icon_key, label, cmd in (
+        tool_specs: list[tuple[str, str, Callable[[], None]]] = [
             ("queues", "Queues & Scheduler", on_open_queues),
             ("categories", "Categories & Rules", on_open_categories),
+        ]
+        if on_open_autopilot is not None:
+            tool_specs.append(("autopilot", "Auto-Pilot Rules", on_open_autopilot))
+        tool_specs.extend([
             ("browser", "Browser Integration", on_open_browser_integration),
             ("settings", "Settings", on_open_settings),
-        ):
+        ])
+        for icon_key, label, cmd in tool_specs:
             tbtn = ttk.Button(
                 self._inner,
                 text=f" {label}",

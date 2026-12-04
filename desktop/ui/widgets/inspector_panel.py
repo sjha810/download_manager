@@ -11,6 +11,7 @@ from typing import Any
 
 from domain.entities import DownloadEntity
 from services.download_service import DownloadService
+from ui.dialogs.flight_recorder_dialog import FlightRecorderDialog
 from ui.formatting import format_bytes, format_eta, format_speed
 from ui.themes.theme_manager import DARK_PALETTE, ThemePalette
 
@@ -69,6 +70,12 @@ class InspectorPanel(ttk.Frame):
             hdr, text="Extract ZIP", command=self._start_extract, style="GlassTool.TButton"
         )
         self._extract_btn.pack(side="right", padx=2)
+        ttk.Button(
+            hdr, text="Hot-Swap URL", command=self._hot_swap_url, style="GlassTool.TButton"
+        ).pack(side="right", padx=2)
+        ttk.Button(
+            hdr, text="Flight Log", command=self._open_flight_log, style="GlassTool.TButton"
+        ).pack(side="right", padx=2)
         ttk.Button(
             hdr, text="Item Limit", command=self._edit_item_limit, style="GlassTool.TButton"
         ).pack(side="right", padx=2)
@@ -175,6 +182,28 @@ class InspectorPanel(ttk.Frame):
     def _handle_close(self) -> None:
         if self._on_close is not None:
             self._on_close()
+
+    def _open_flight_log(self) -> None:
+        if self._current_id is not None:
+            FlightRecorderDialog(self, self._svc, self._current_id)
+
+    def _hot_swap_url(self) -> None:
+        if self._current_id is None:
+            return
+        new_url = simpledialog.askstring(
+            "Hot-Swap Expired / Mirror URL",
+            "Enter compatible replacement URL (keeps all downloaded segments):",
+            initialvalue=self._current_url,
+            parent=self,
+        )
+        if not new_url or not new_url.strip():
+            return
+        try:
+            updated = self._svc.hot_swap_url(self._current_id, new_url.strip())
+            self.set_download(updated)
+            self._hash_result_var.set("Hot-swapped URL verified; resuming from saved progress.")
+        except Exception as exc:
+            self._hash_result_var.set(f"Hot-swap rejected: {exc}")
 
     def _edit_item_limit(self) -> None:
         if self._current_id is None:
