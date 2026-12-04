@@ -44,6 +44,7 @@ class SidebarNav(ttk.Frame):
         on_open_browser_integration: Callable[[], None],
         on_open_settings: Callable[[], None],
         on_open_autopilot: Callable[[], None] | None = None,
+        on_open_site_logins: Callable[[], None] | None = None,
         on_toggle_mode: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, width=self.FULL_WIDTH, style="GlassSidebar.TFrame")
@@ -132,6 +133,8 @@ class SidebarNav(ttk.Frame):
         ]
         if on_open_autopilot is not None:
             tool_specs.append(("autopilot", "Auto-Pilot Rules", on_open_autopilot))
+        if on_open_site_logins is not None:
+            tool_specs.append(("shield", "Site Logins", on_open_site_logins))
         tool_specs.extend([
             ("browser", "Browser Integration", on_open_browser_integration),
             ("settings", "Settings", on_open_settings),

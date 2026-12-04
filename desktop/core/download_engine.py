@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import threading
@@ -9,6 +10,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import urlparse
 
 from config.constants import DEFAULT_DB_PROGRESS_FLUSH_INTERVAL_SEC, DEFAULT_STREAM_READ_CHUNK_BYTES
 from core.retry_manager import RetryManager, RetryPolicy
@@ -29,6 +31,7 @@ from domain.exceptions import (
 from domain.state_machine import validate_transition
 from infrastructure.database.models import utc_now
 from infrastructure.database.repositories import DownloadRepository
+from infrastructure.ftp_client import download_ftp_file, probe_ftp_url
 from infrastructure.http_client import (
     HttpClientConfig,
     build_httpx_client,
@@ -65,6 +68,8 @@ class EngineSettings:
         retry_max_delay_seconds: float = 60.0,
         max_download_size_bytes: int = 100 * 1024 * 1024 * 1024,
         http_config: HttpClientConfig | None = None,
+        block_virus_links: bool = True,
+        credential_provider: Callable[[str], tuple[str, str] | None] | None = None,
     ) -> None:
         self.temp_dir = temp_dir
         self.max_segments = max(1, max_segments)
@@ -77,6 +82,8 @@ class EngineSettings:
         )
         self.max_download_size_bytes = max_download_size_bytes
         self.http_config = http_config or HttpClientConfig()
+        self.block_virus_links = block_virus_links
+        self.credential_provider = credential_provider
 
 
 class _WorkerControl:
@@ -164,6 +171,15 @@ class DownloadEngine:
             safe_headers = filter_safe_headers(extra_headers)
             if dl.referer and "Referer" not in safe_headers and "referer" not in safe_headers:
                 safe_headers["Referer"] = dl.referer
+            if (
+                urlparse(dl.url).scheme.lower() in {"http", "https"}
+                and self._settings.credential_provider is not None
+                and "Authorization" not in safe_headers
+            ):
+                creds = self._settings.credential_provider(dl.url)
+                if creds is not None:
+                    token = base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode("ascii")
+                    safe_headers["Authorization"] = f"Basic {token}"
 
             per_dl_limiter = BandwidthLimiter(dl.bandwidth_limit_kbps)
             attempt = dl.retry_count
@@ -238,11 +254,23 @@ class DownloadEngine:
             raise DownloadError(f"Download {download_id} disappeared.")
 
         validate_download_url(
-            dl.url, allow_private_network=self._settings.http_config.allow_private_network
+            dl.url,
+            allow_private_network=self._settings.http_config.allow_private_network,
+            block_virus_links=self._settings.block_virus_links,
         )
 
         self._transition(download_id, DownloadStatus.PROBING, error_message=None, speed=0.0)
         self._emit_from_db(download_id, speed_bps=0.0, eta_seconds=None)
+
+        scheme = urlparse(dl.url).scheme.lower()
+        if scheme in {"ftp", "ftps"}:
+            return self._run_ftp_attempt(
+                download_id,
+                dl=dl,
+                ctrl=ctrl,
+                per_dl_limiter=per_dl_limiter,
+                tracker=tracker,
+            )
 
         probe = probe_download_url(dl.url, self._settings.http_config, extra_headers=extra_headers)
         if (
@@ -319,6 +347,102 @@ class DownloadEngine:
             per_dl_limiter=per_dl_limiter,
             tracker=tracker,
         )
+
+    def _run_ftp_attempt(
+        self,
+        download_id: int,
+        *,
+        dl: DownloadEntity,
+        ctrl: _WorkerControl,
+        per_dl_limiter: BandwidthLimiter,
+        tracker: SpeedTracker,
+    ) -> DownloadStatus:
+        creds = (
+            self._settings.credential_provider(dl.url)
+            if self._settings.credential_provider is not None
+            else None
+        )
+        cfg = self._settings.http_config
+        probe = probe_ftp_url(
+            dl.url, timeout=cfg.read_timeout, verify_ssl=cfg.verify_ssl, credentials=creds
+        )
+        if (
+            probe.content_length is not None
+            and probe.content_length > self._settings.max_download_size_bytes
+        ):
+            raise PermanentDownloadError(
+                f"File size ({probe.content_length} bytes) exceeds configured limit."
+            )
+        target_path = Path(dl.save_path)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        file_size = probe.content_length if probe.content_length is not None else 0
+        if file_size > 0:
+            rem = max(0, file_size - dl.downloaded_size)
+            check_disk_space(target_path.parent, rem)
+            check_disk_space(self._settings.temp_dir, rem)
+
+        self._repo.update_fields(
+            download_id,
+            file_size=file_size,
+            supports_ranges=True,
+            supports_resume=True,
+            mime_type=probe.content_type or dl.mime_type,
+        )
+        self._transition(download_id, DownloadStatus.DOWNLOADING)
+        tracker.reset()
+        part_path = self._single_part_path(download_id)
+
+        def _on_ftp_progress(downloaded: int, speed_bps: float) -> None:
+            pct = min(100.0, (downloaded / file_size) * 100.0) if file_size > 0 else 0.0
+            self._repo.update_fields(
+                download_id, downloaded_size=downloaded, progress=pct, speed=speed_bps
+            )
+            self._emit_snapshot(
+                ProgressSnapshot(
+                    download_id=download_id,
+                    status=DownloadStatus.DOWNLOADING,
+                    downloaded_size=downloaded,
+                    file_size=file_size,
+                    progress=pct,
+                    speed_bps=speed_bps,
+                    eta_seconds=(
+                        max(0.0, (file_size - downloaded) / speed_bps)
+                        if file_size > 0 and speed_bps > 0
+                        else None
+                    ),
+                    active_segments=1,
+                )
+            )
+
+        downloaded = download_ftp_file(
+            dl.url,
+            part_path,
+            timeout=cfg.read_timeout,
+            verify_ssl=cfg.verify_ssl,
+            credentials=creds,
+            stop_event=ctrl.stop_event,
+            global_limiter=self._global_limiter,
+            per_dl_limiter=per_dl_limiter,
+            tracker=tracker,
+            on_bytes=_on_ftp_progress,
+        )
+        if ctrl.stop_event.is_set():
+            return self._handle_stop(download_id, ctrl)
+
+        final_size = file_size if file_size > 0 else downloaded
+        os.replace(part_path, target_path)
+        self._transition(
+            download_id,
+            DownloadStatus.COMPLETED,
+            file_size=final_size,
+            downloaded_size=final_size,
+            progress=100.0,
+            speed=0.0,
+            completed_at=utc_now(),
+            error_message=None,
+        )
+        self._emit_from_db(download_id, speed_bps=0.0, eta_seconds=0.0)
+        return DownloadStatus.COMPLETED
 
     def _verify_resource_unchanged(self, dl: DownloadEntity, probe: ProbeResult) -> None:
         """Prevent file corruption on resume if the remote resource has changed."""

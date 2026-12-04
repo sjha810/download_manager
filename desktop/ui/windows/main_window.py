@@ -22,9 +22,11 @@ from services.download_service import DownloadService
 from services.settings_service import SettingsService
 from ui.dialogs.add_download_dialog import AddDownloadDialog
 from ui.dialogs.autopilot_dialog import AutoPilotDialog
+from ui.dialogs.drop_target_window import DropTargetWindow
 from ui.dialogs.flight_recorder_dialog import FlightRecorderDialog
 from ui.dialogs.link_grabber_dialog import LinkGrabberDialog
 from ui.dialogs.remote_zip_dialog import RemoteZipXRayDialog
+from ui.dialogs.site_logins_dialog import SiteLoginsDialog
 from ui.formatting import format_bytes, format_speed
 from ui.themes.icons import IconPack
 from ui.themes.theme_manager import ThemeManager
@@ -121,6 +123,7 @@ class MainWindow:
         self._clip_url_var = tk.StringVar(value="")
         self._tray_icon: Any = None
         self._closed = False
+        self._drop_window: DropTargetWindow | None = None
 
         self._build_layout()
         self._bind_shortcuts()
@@ -196,6 +199,7 @@ class MainWindow:
         _tbtn("export", "Export", self._export_list)
         self._clip_watch_btn = _tbtn("clipboard", "Clip Watch", self.toggle_clipboard_watch)
         self._inspector_btn = _tbtn("inspector", "Inspector", self.toggle_inspector)
+        _tbtn("grab", "Drop Box", self.toggle_drop_box)
 
         _tbtn("settings", "Settings", self.open_settings, right=True)
         _tbtn("theme", "Theme", self.toggle_theme, right=True)
@@ -220,6 +224,7 @@ class MainWindow:
             on_open_browser_integration=self.open_browser_integration,
             on_open_settings=self.open_settings,
             on_open_autopilot=self.open_autopilot,
+            on_open_site_logins=self.open_site_logins,
             on_toggle_mode=self.toggle_sidebar,
         )
         self.sidebar.pack(side="left", fill="y")
@@ -702,6 +707,9 @@ class MainWindow:
         latest_per_dl: dict[int, ProgressSnapshot] = {}
 
         for ev in events:
+            if ev.kind == "status" and ev.payload == "queue_exit":
+                self.root.after(200, self.quit_app)
+                return
             if ev.kind == "refresh":
                 needs_full_refresh = True
             elif ev.kind == "progress" and isinstance(ev.payload, ProgressSnapshot):
@@ -723,6 +731,8 @@ class MainWindow:
         )
         self.speed_graph.push_speed(total_speed)
         self.stat_speed.set_value(format_speed(total_speed))
+        if self._drop_window is not None and self._drop_window.winfo_exists():
+            self._drop_window.update_speed(total_speed)
 
         if needs_full_refresh:
             self.refresh_downloads()
@@ -959,6 +969,22 @@ class MainWindow:
 
     def open_autopilot(self) -> None:
         AutoPilotDialog(self.root, self._svc, theme_manager=self._theme_mgr)
+
+    def open_site_logins(self) -> None:
+        SiteLoginsDialog(self.root, self._svc, theme_manager=self._theme_mgr)
+
+    def toggle_drop_box(self) -> None:
+        if self._drop_window is not None and self._drop_window.winfo_exists():
+            self._drop_window.destroy()
+            self._drop_window = None
+            return
+        self._drop_window = DropTargetWindow(
+            self.root,
+            self._svc,
+            on_added=self.refresh_downloads,
+            on_show_main=self.show_window,
+            theme_manager=self._theme_mgr,
+        )
 
     def open_flight_recorder(self, download_id: int) -> None:
         FlightRecorderDialog(self.root, self._svc, download_id, theme_manager=self._theme_mgr)

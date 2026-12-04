@@ -163,7 +163,7 @@ def test_advanced_service_features(tmp_path: Path) -> None:
     )
     assert urls == ["https://example.com/a.zip", "https://example.com/b.pdf"]
     added, errors = dl_svc.add_batch_downloads(
-        [*urls, "ftp://invalid.example.com/bad"], start_immediately=False
+        [*urls, "gopher://invalid.example.com/bad"], start_immediately=False
     )
     assert len(added) == 2
     assert len(errors) == 1

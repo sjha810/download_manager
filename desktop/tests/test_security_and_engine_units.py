@@ -37,11 +37,15 @@ from modules.bandwidth_control.limiter import BandwidthLimiter, SpeedTracker
 
 def test_url_validation_and_ssrf_guards() -> None:
     assert validate_download_url("https://example.com/file.zip") == "https://example.com/file.zip"
+    assert validate_download_url("ftp://example.com/file.zip") == "ftp://example.com/file.zip"
+    assert validate_download_url("ftps://example.com/file.zip") == "ftps://example.com/file.zip"
 
     for bad in [
-        "ftp://example.com/file.zip",
+        "gopher://example.com/file.zip",
         "file:///etc/passwd",
         "javascript:alert(1)",
+        "https://secure.eicar.org/eicar.com.txt",
+        "https://example.com/invoice.pdf.exe",
         "https://user:pass@example.com/a.zip",
         "http://127.0.0.1/secret",
         "http://localhost:8080/api",

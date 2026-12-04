@@ -1,6 +1,41 @@
 import { ExtensionSettings } from "../shared/types";
 
-const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
+const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "ftp:", "ftps:", "data:"]);
+const HIGH_RISK_EXTS = new Set([".scr", ".pif", ".hta", ".vbs", ".vbe", ".jse", ".wsf", ".wsh", ".cpl", ".lnk"]);
+const NON_EXEC_EXTS = new Set([".pdf", ".txt", ".md", ".doc", ".docx", ".jpg", ".jpeg", ".png", ".gif", ".zip", ".mp4"]);
+const BINARY_EXTS = new Set([".exe", ".msi", ".dll", ".bat", ".cmd", ".ps1"]);
+
+export function isVirusOrMalwareUrl(rawUrl: string): boolean {
+  const lower = rawUrl.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("data:text/html")) {
+    return true;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "data:") {
+      return lower.includes("x-msdownload") || lower.includes("x-dosexec");
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes("eicar.org") || host.includes("malware.") || host.includes("ransomware.") || host.includes("trojan.")) {
+      return true;
+    }
+    const leaf = decodeURIComponent(parsed.pathname).split("/").pop()?.toLowerCase() ?? "";
+    if (leaf.includes("eicar")) return true;
+    const ext = extractExtensionFromUrlOrName(rawUrl);
+    if (HIGH_RISK_EXTS.has(ext)) return true;
+    const parts = leaf.split(".");
+    if (parts.length >= 3) {
+      const prevExt = `.${parts[parts.length - 2]}`;
+      if (NON_EXEC_EXTS.has(prevExt) && BINARY_EXTS.has(ext)) {
+        return true;
+      }
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
 
 export function isSupportedHttpUrl(rawUrl: string): boolean {
   try {
@@ -8,7 +43,16 @@ export function isSupportedHttpUrl(rawUrl: string): boolean {
     if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
       return false;
     }
-    if (!parsed.hostname || parsed.username || parsed.password) {
+    if (isVirusOrMalwareUrl(rawUrl)) {
+      return false;
+    }
+    if (parsed.protocol === "data:") {
+      return rawUrl.includes(",");
+    }
+    if (!parsed.hostname) {
+      return false;
+    }
+    if ((parsed.protocol === "http:" || parsed.protocol === "https:") && (parsed.username || parsed.password)) {
       return false;
     }
     return true;
@@ -20,7 +64,7 @@ export function isSupportedHttpUrl(rawUrl: string): boolean {
 export function extractUrlsFromText(text: string): string[] {
   const seen = new Set<string>();
   const urls: string[] = [];
-  const matches = text.match(/https?:\/\/[^\s<>"']+/gi) ?? [];
+  const matches = text.match(/(?:https?|ftps?):\/\/[^\s<>"']+/gi) ?? [];
   for (const raw of matches) {
     const cleaned = raw.replace(/[.,;)\]}]+$/, "");
     if (!seen.has(cleaned) && isSupportedHttpUrl(cleaned)) {

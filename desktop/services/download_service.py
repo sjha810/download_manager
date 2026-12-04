@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -18,7 +19,7 @@ from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import unquote_to_bytes, urljoin, urlparse
 
 from core.download_engine import EngineSettings
 from core.download_manager import DownloadManager
@@ -33,7 +34,7 @@ from domain.entities import (
     ScheduleEntity,
 )
 from domain.enums import DownloadStatus, DuplicateAction, RecurrenceType
-from domain.exceptions import DownloadError, ValidationError
+from domain.exceptions import DownloadError, UnsafeUrlError, ValidationError
 from infrastructure.database.models import utc_now
 from infrastructure.database.repositories import (
     CategoryRepository,
@@ -43,6 +44,7 @@ from infrastructure.database.repositories import (
     SettingsRepository,
 )
 from infrastructure.database.session import DatabaseManager
+from infrastructure.ftp_client import probe_ftp_url
 from infrastructure.http_client import (
     HttpClientConfig,
     build_httpx_client,
@@ -60,6 +62,12 @@ from infrastructure.security import (
 )
 from modules.autopilot import AutoPilotEngine
 from modules.categories.manager import CategoryManager
+from modules.security_shield import (
+    SiteLoginsManager,
+    inspect_url_for_virus,
+    scan_bytes_for_virus,
+    scan_file_for_virus,
+)
 from modules.video_download.extractor import MediaInspectionResult, VideoDownloadModule
 from modules.xray import (
     MirrorBenchmarkResult,
@@ -118,6 +126,11 @@ class DownloadService:
         self._notifications = notifications or NotificationService()
         self._video_module = VideoDownloadModule(self._build_http_config())
 
+        self._autopilot = AutoPilotEngine(SettingsRepository(db))
+        self._site_logins = SiteLoginsManager(SettingsRepository(db))
+        self._flight_recorder = FlightRecorder()
+        self._lock = threading.Lock()
+
         self._dl_mgr = DownloadManager(
             self._dl_repo,
             self._build_engine_settings(),
@@ -137,9 +150,7 @@ class DownloadService:
         self._notified_terminal: set[tuple[int, str]] = set()
         self._expected_checksums: dict[int, str] = {}
         self._auto_extract_ids: set[int] = set()
-        self._autopilot = AutoPilotEngine(SettingsRepository(db))
-        self._flight_recorder = FlightRecorder()
-        self._lock = threading.Lock()
+        self._post_pipeline_events: dict[int, threading.Event] = {}
 
     @property
     def download_manager(self) -> DownloadManager:
@@ -166,6 +177,10 @@ class DownloadService:
         return self._autopilot
 
     @property
+    def site_logins(self) -> SiteLoginsManager:
+        return self._site_logins
+
+    @property
     def flight_recorder(self) -> FlightRecorder:
         return self._flight_recorder
 
@@ -179,9 +194,22 @@ class DownloadService:
         self._scheduler.start()
         self._dl_repo.purge_old_history(cfg.history_retention_days)
 
+    def _wait_post_pipeline(
+        self, download_id: int | None = None, timeout: float = 15.0
+    ) -> None:
+        with self._lock:
+            events = (
+                [self._post_pipeline_events[download_id]]
+                if download_id is not None and download_id in self._post_pipeline_events
+                else ([] if download_id is not None else list(self._post_pipeline_events.values()))
+            )
+        for ev in events:
+            ev.wait(timeout=timeout)
+
     def stop_background_services(self) -> None:
         self._scheduler.stop()
         self._dl_mgr.shutdown(wait=True, timeout=10.0)
+        self._wait_post_pipeline(timeout=15.0)
 
     def apply_updated_settings(self) -> None:
         cfg = self._settings.config
@@ -224,12 +252,27 @@ class DownloadService:
     ) -> DownloadEntity:
         cfg = self._settings.config
         validated_url = validate_download_url(
-            url, allow_private_network=cfg.allow_private_network_urls
+            url,
+            allow_private_network=cfg.allow_private_network_urls,
+            block_virus_links=cfg.block_virus_links,
         )
-        clean_name = sanitize_filename(
-            filename or derive_filename_from_url(validated_url),
-            fallback="download.bin",
-        )
+        scheme = urlparse(validated_url).scheme.lower()
+        data_bytes: bytes | None = None
+        if scheme == "data":
+            raw_hdr, raw_body = validated_url[5:].split(",", 1)
+            data_mime = raw_hdr.split(";", 1)[0].strip().lower() or "application/octet-stream"
+            mime_type = mime_type or data_mime
+            if ";base64" in raw_hdr.lower():
+                data_bytes = base64.b64decode(raw_body, validate=True)
+            else:
+                data_bytes = unquote_to_bytes(raw_body)
+            ext_guess = ".txt" if "text/" in data_mime else ".bin"
+            clean_name = sanitize_filename(filename or f"data_payload{ext_guess}")
+        else:
+            clean_name = sanitize_filename(
+                filename or derive_filename_from_url(validated_url),
+                fallback="download.bin",
+            )
         category = self._categories.detect_category(
             clean_name, mime_type, preferred_name=category_name
         )
@@ -275,6 +318,43 @@ class DownloadService:
 
         existing_in_q = self._queue_repo.list_queue_downloads(target_queue.id)
         next_pos = max((d.queue_position for d in existing_in_q), default=-1) + 1
+
+        if data_bytes is not None:
+            if cfg.block_virus_links:
+                scan = scan_bytes_for_virus(
+                    data_bytes,
+                    filename=resolved_path.name,
+                    url=f"https://data-uri.local/{resolved_path.name}",
+                    content_type=mime_type,
+                )
+                if not scan.clean:
+                    raise UnsafeUrlError(f"[{scan.threat_name}] {scan.reason}")
+            resolved_path.write_bytes(data_bytes)
+            entity = self._dl_repo.create(
+                DownloadEntity(
+                    id=None,
+                    url=validated_url[:512],
+                    filename=resolved_path.name,
+                    save_path=str(resolved_path),
+                    file_size=len(data_bytes),
+                    downloaded_size=len(data_bytes),
+                    progress=100.0,
+                    status=DownloadStatus.COMPLETED,
+                    completed_at=utc_now(),
+                    category_id=category.id,
+                    category_name=category.name,
+                    queue_id=target_queue.id,
+                    queue_position=next_pos,
+                    priority=eff_priority,
+                    mime_type=mime_type,
+                )
+            )
+            if entity.id is not None:
+                self._flight_recorder.record(
+                    entity.id, "completed", f"Decoded data: URI ({len(data_bytes)} bytes)."
+                )
+            self._push_ui_event(UiEvent(kind="refresh", payload=entity.id))
+            return entity
 
         entity = self._dl_repo.create(
             DownloadEntity(
@@ -538,6 +618,7 @@ class DownloadService:
         return results
 
     def move_to_trash(self, download_id: int) -> None:
+        self._wait_post_pipeline(download_id)
         dl = self._dl_repo.get(download_id)
         if dl is None:
             return
@@ -556,6 +637,7 @@ class DownloadService:
         self._push_ui_event(UiEvent(kind="refresh", payload=download_id))
 
     def delete_download(self, download_id: int, *, delete_file: bool = False) -> None:
+        self._wait_post_pipeline(download_id)
         dl = self._dl_repo.get(download_id)
         if dl is None:
             return
@@ -569,6 +651,7 @@ class DownloadService:
         self._push_ui_event(UiEvent(kind="refresh", payload=download_id))
 
     def rename_download(self, download_id: int, new_filename: str) -> Path:
+        self._wait_post_pipeline(download_id)
         dl = self._dl_repo.get(download_id)
         if dl is None:
             raise DownloadError(f"Download {download_id} not found.")
@@ -584,6 +667,7 @@ class DownloadService:
         return new_path
 
     def open_file(self, download_id: int) -> None:
+        self._wait_post_pipeline(download_id)
         dl = self._dl_repo.get(download_id)
         if dl is None or dl.status != DownloadStatus.COMPLETED:
             raise ValidationError("Only completed downloads can be opened.")
@@ -721,13 +805,78 @@ class DownloadService:
         return limit
 
     def probe_url(self, url: str) -> dict[str, Any]:
-        """Validate URL, fetch metadata, and run pre-flight magic-byte forensics."""
+        """Validate URL (blocking virus links), probe metadata, and run magic-byte forensics."""
         cfg = self._settings.config
         validated = validate_download_url(
-            url, allow_private_network=cfg.allow_private_network_urls
+            url,
+            allow_private_network=cfg.allow_private_network_urls,
+            block_virus_links=cfg.block_virus_links,
         )
+        scheme = urlparse(validated).scheme.lower()
         http_cfg = self._build_http_config()
-        probe = probe_download_url(validated, http_cfg)
+
+        if scheme in {"ftp", "ftps"}:
+            probe = probe_ftp_url(
+                validated,
+                timeout=http_cfg.read_timeout,
+                verify_ssl=http_cfg.verify_ssl,
+                credentials=self._site_logins.get_for_url(validated),
+            )
+            fname = sanitize_filename(
+                probe.suggested_filename or derive_filename_from_url(validated),
+                fallback="ftp_download.bin",
+            )
+            cat = self._categories.detect_category(fname, probe.content_type)
+            return {
+                "final_url": probe.final_url,
+                "filename": fname,
+                "file_size": probe.content_length,
+                "content_type": probe.content_type or "application/octet-stream",
+                "accept_ranges": True,
+                "category": cat.name,
+                "etag": None,
+                "magic_type": f"{scheme.upper()} File Transfer",
+                "risk_level": "SAFE",
+                "is_remote_zip": fname.lower().endswith(".zip"),
+                "warnings": [],
+            }
+
+        if scheme == "data":
+            hdr, body = validated[5:].split(",", 1)
+            mime = hdr.split(";", 1)[0].strip().lower() or "application/octet-stream"
+            raw = (
+                base64.b64decode(body, validate=True)
+                if ";base64" in hdr.lower()
+                else unquote_to_bytes(body)
+            )
+            fname = sanitize_filename(
+                "data_payload.txt" if "text/" in mime else "data_payload.bin"
+            )
+            audit = audit_file_bytes(
+                raw[:64], filename=fname, final_url="https://data.local/", content_type=mime
+            )
+            cat = self._categories.detect_category(fname, mime)
+            return {
+                "final_url": validated[:128],
+                "filename": fname,
+                "file_size": len(raw),
+                "content_type": mime,
+                "accept_ranges": False,
+                "category": cat.name,
+                "etag": None,
+                "magic_type": audit.magic_type,
+                "risk_level": audit.risk_level,
+                "is_remote_zip": False,
+                "warnings": list(audit.warnings),
+            }
+
+        req_headers: dict[str, str] = {}
+        creds = self._site_logins.get_for_url(validated)
+        if creds is not None:
+            token = base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode("ascii")
+            req_headers["Authorization"] = f"Basic {token}"
+
+        probe = probe_download_url(validated, http_cfg, extra_headers=req_headers or None)
         fname = sanitize_filename(
             probe.suggested_filename or derive_filename_from_url(probe.final_url),
             fallback="download.bin",
@@ -735,12 +884,27 @@ class DownloadService:
         cat = self._categories.detect_category(fname, probe.content_type)
         head_bytes = b""
         try:
-            head_bytes = fetch_head_bytes(probe.final_url, http_cfg, num_bytes=64)
+            head_bytes = fetch_head_bytes(
+                probe.final_url, http_cfg, num_bytes=128, extra_headers=req_headers or None
+            )
         except Exception as exc:
             logger.debug("Pre-flight head byte read skipped for %s: %s", probe.final_url, exc)
 
+        if cfg.block_virus_links:
+            url_check = inspect_url_for_virus(probe.final_url)
+            if not url_check.clean:
+                raise UnsafeUrlError(f"[{url_check.threat_name}] {url_check.reason}")
+            payload_check = scan_bytes_for_virus(
+                head_bytes,
+                filename=fname,
+                url=probe.final_url,
+                content_type=probe.content_type,
+            )
+            if not payload_check.clean:
+                raise UnsafeUrlError(f"[{payload_check.threat_name}] {payload_check.reason}")
+
         audit = audit_file_bytes(
-            head_bytes,
+            head_bytes[:64],
             filename=fname,
             final_url=probe.final_url,
             content_type=probe.content_type,
@@ -993,6 +1157,8 @@ class DownloadService:
             retry_max_delay_seconds=cfg.retry_max_delay_seconds,
             max_download_size_bytes=cfg.max_download_size_bytes,
             http_config=self._build_http_config(),
+            block_virus_links=cfg.block_virus_links,
+            credential_provider=self._site_logins.get_for_url,
         )
 
     def _on_engine_progress(self, snapshot: ProgressSnapshot) -> None:
@@ -1019,34 +1185,92 @@ class DownloadService:
                     expected = self._expected_checksums.pop(snapshot.download_id, None)
                     rule_auto_extract = snapshot.download_id in self._auto_extract_ids
                     self._auto_extract_ids.discard(snapshot.download_id)
-                if expected:
-                    threading.Thread(
-                        target=self._run_post_verify,
-                        args=(snapshot.download_id, name, expected),
-                        name=f"fluxdm-post-hash-{snapshot.download_id}",
-                        daemon=True,
-                    ).start()
-                if (
+                should_unzip = bool(
                     (cfg.auto_extract_archives or rule_auto_extract)
                     and dl is not None
                     and dl.save_path.lower().endswith(".zip")
-                ):
+                )
+                if cfg.scan_completed_with_antivirus or expected or should_unzip:
+                    done_ev = threading.Event()
+                    with self._lock:
+                        self._post_pipeline_events[snapshot.download_id] = done_ev
                     threading.Thread(
-                        target=self._run_post_extract,
-                        args=(snapshot.download_id, name),
-                        name=f"fluxdm-post-unzip-{snapshot.download_id}",
+                        target=self._run_post_completion_pipeline,
+                        args=(snapshot.download_id, name, expected, should_unzip, done_ev),
+                        name=f"fluxdm-post-done-{snapshot.download_id}",
                         daemon=True,
                     ).start()
-                if cfg.notify_on_queue_complete:
-                    stats = self.get_statistics()
-                    if int(stats["active"]) == 0 and int(stats["queued"]) == 0:
+
+                stats = self.get_statistics()
+                if int(stats["active"]) == 0 and int(stats["queued"]) == 0:
+                    if cfg.notify_on_queue_complete:
                         self._notifications.notify(
                             "Queue Complete", "All active & queued FluxDM downloads finished."
                         )
+                    self._run_queue_complete_action(cfg.on_queue_complete_action)
             elif snapshot.status == DownloadStatus.FAILED and cfg.notify_on_fail:
                 self._notifications.notify(
                     "Download Failed", f"{name}: {snapshot.error_message or 'Transfer error'}"
                 )
+
+    def _run_post_completion_pipeline(
+        self,
+        dl_id: int,
+        name: str,
+        expected: str | None,
+        should_unzip: bool,
+        done_ev: threading.Event | None = None,
+    ) -> None:
+        try:
+            cfg = self._settings.config
+            if cfg.scan_completed_with_antivirus:
+                dl = self._dl_repo.get(dl_id)
+                if dl is not None:
+                    res = scan_file_for_virus(
+                        Path(dl.save_path), use_defender=True, quarantine_on_detect=True
+                    )
+                    if not res.clean:
+                        msg = f"[{res.threat_name}] {res.reason}"
+                        self._dl_repo.update_fields(
+                            dl_id,
+                            status=DownloadStatus.FAILED,
+                            progress=0.0,
+                            error_message=msg,
+                        )
+                        self._flight_recorder.record(dl_id, "security", f"BLOCKED: {msg}")
+                        self._notifications.notify("Virus / Threat Quarantined", f"{name}: {msg}")
+                        self._push_ui_event(UiEvent(kind="refresh", payload=dl_id))
+                        return
+            if expected:
+                self._run_post_verify(dl_id, name, expected)
+            if should_unzip:
+                self._run_post_extract(dl_id, name)
+        finally:
+            if done_ev is not None:
+                done_ev.set()
+            with self._lock:
+                if self._post_pipeline_events.get(dl_id) is done_ev:
+                    self._post_pipeline_events.pop(dl_id, None)
+
+    def _run_queue_complete_action(self, action: str) -> None:
+        act = action.strip().lower()
+        if act in ("", "none", "notify"):
+            return
+        logger.info("Executing post-queue power action: %s", act)
+        if act == "exit":
+            self._push_ui_event(UiEvent(kind="status", payload="queue_exit"))
+            return
+        if platform.system() != "Windows":
+            return
+        try:
+            if act == "sleep":
+                subprocess.Popen(
+                    ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"]
+                )
+            elif act == "shutdown":
+                subprocess.Popen(["shutdown", "/s", "/t", "30"])
+        except Exception as exc:
+            logger.warning("Post-queue system action '%s' failed: %s", act, exc)
 
     def _run_post_verify(self, dl_id: int, name: str, expected: str) -> None:
         try:

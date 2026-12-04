@@ -134,9 +134,12 @@
       <div id="panel-batch" class="quick-form hidden">
         <label for="batch-urls" class="sr-only">Batch URLs</label>
         <textarea id="batch-urls" rows="4" placeholder="Paste multiple HTTP/HTTPS URLs or mixed text..."></textarea>
-        <div class="row">
-          <button id="btn-grab-tab" class="btn-secondary" type="button" title="Scan links from the active webpage">Grab Tab Links</button>
-          <button id="btn-extract-urls" class="btn-secondary" type="button">Extract URLs</button>
+        <div class="row batch-tools-row">
+          <button id="btn-grab-tab" class="btn-secondary flex-1" type="button" title="Scan links from the active webpage">Grab Tab Links</button>
+          <button id="btn-extract-urls" class="btn-secondary flex-1" type="button">Extract URLs</button>
+        </div>
+        <div class="row batch-submit-row">
+          <label for="batch-category" class="sr-only">Batch category</label>
           <select id="batch-category">
             <option value="Auto">Auto</option>
             <option value="Documents">Documents</option>
@@ -147,7 +150,12 @@
             <option value="Software">Software</option>
             <option value="Other">Other</option>
           </select>
-          <button id="btn-send-batch-list" class="btn-primary" type="button">Send All</button>
+          <button id="btn-send-batch-list" class="btn-primary flex-1" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>Send All</span>
+          </button>
         </div>
       </div>
 

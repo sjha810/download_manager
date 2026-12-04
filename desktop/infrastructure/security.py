@@ -13,7 +13,7 @@ from domain.enums import DuplicateAction
 from domain.exceptions import DiskSpaceError, PathTraversalError, UnsafeUrlError
 from infrastructure.logging_setup import redact_sensitive_text
 
-_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_ALLOWED_SCHEMES = frozenset({"http", "https", "ftp", "ftps", "data"})
 _WINDOWS_INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -42,23 +42,45 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
-def validate_download_url(url: str, *, allow_private_network: bool = False) -> str:
-    """Validate an HTTP/HTTPS URL and block unsafe SSRF targets unless explicitly allowed."""
+def validate_download_url(
+    url: str,
+    *,
+    allow_private_network: bool = False,
+    block_virus_links: bool = True,
+) -> str:
+    """Validate universal download URLs (HTTP/HTTPS/FTP/FTPS/data) & block virus/SSRF threats."""
     if not isinstance(url, str):
         raise UnsafeUrlError("URL must be a string.")
     cleaned = url.strip()
-    if not cleaned or len(cleaned) > 4096:
-        raise UnsafeUrlError("URL is empty or exceeds maximum allowed length (4096).")
+    if not cleaned or len(cleaned) > 65536:
+        raise UnsafeUrlError("URL is empty or exceeds maximum allowed length.")
 
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
-        raise UnsafeUrlError(f"Unsupported URL scheme '{parsed.scheme}'. Only HTTP/HTTPS allowed.")
+        raise UnsafeUrlError(
+            f"Unsupported URL scheme '{parsed.scheme}'. Supported: HTTP, HTTPS, FTP, FTPS, data."
+        )
+
+    if block_virus_links:
+        from modules.security_shield.virus_guard import inspect_url_for_virus
+
+        scan = inspect_url_for_virus(cleaned)
+        if not scan.clean:
+            raise UnsafeUrlError(f"[{scan.threat_name}] {scan.reason}")
+
+    if scheme == "data":
+        if "," not in cleaned:
+            raise UnsafeUrlError("Malformed data: URI (missing payload comma separator).")
+        return cleaned
+
+    if len(cleaned) > 4096:
+        raise UnsafeUrlError("URL exceeds maximum allowed length (4096).")
 
     if not parsed.netloc or not parsed.hostname:
         raise UnsafeUrlError("URL is missing a valid hostname.")
 
-    if parsed.username or parsed.password:
+    if scheme in {"http", "https"} and (parsed.username or parsed.password):
         raise UnsafeUrlError("URLs containing embedded credentials are not permitted.")
 
     hostname = parsed.hostname.strip().lower()
@@ -74,7 +96,8 @@ def validate_download_url(url: str, *, allow_private_network: bool = False) -> s
         except ValueError:
             # Resolve DNS to prevent DNS rebinding / internal IP aliases when resolvable
             try:
-                port = parsed.port or (443 if scheme == "https" else 80)
+                default_ports = {"https": 443, "http": 80, "ftp": 21, "ftps": 21}
+                port = parsed.port or default_ports.get(scheme, 80)
                 infos = socket.getaddrinfo(hostname, port)
                 for info in infos:
                     addr = str(info[4][0]).split("%")[0]

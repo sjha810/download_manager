@@ -226,6 +226,7 @@ async function handleGrabTabLinks(): Promise<void> {
 
 async function handleBatchSend(): Promise<void> {
   const area = el<HTMLTextAreaElement>("batch-urls");
+  const btn = el<HTMLButtonElement>("btn-send-batch-list");
   const urls = extractUrlsFromText(area.value);
   const category = el<HTMLSelectElement>("batch-category").value;
   const feedback = el("quick-feedback");
@@ -233,20 +234,36 @@ async function handleBatchSend(): Promise<void> {
     feedback.textContent = "Paste one or more valid HTTP/HTTPS URLs.";
     return;
   }
+  btn.disabled = true;
   feedback.textContent = `Sending ${urls.length} URL(s) to FluxDM...`;
-  const resp = await nativeClient.send<{ accepted?: number; rejected?: number }>("add_batch", {
-    items: urls.slice(0, 100).map((url) => ({
-      url,
-      category: category === "Auto" ? undefined : category,
-    })),
-  });
-  if (resp.ok) {
-    feedback.textContent = `Queued ${resp.data.accepted ?? urls.length} download(s).`;
-    area.value = "";
-  } else {
-    feedback.textContent = resp.error?.message ?? "Batch transfer failed.";
+  try {
+    const resp = await nativeClient.send<{ accepted?: number; rejected?: number }>("add_batch", {
+      items: urls.slice(0, 100).map((url) => ({
+        url,
+        category: category === "Auto" ? undefined : category,
+      })),
+    });
+    if (resp.ok) {
+      const accepted = resp.data.accepted ?? urls.length;
+      const rejected = resp.data.rejected ?? 0;
+      if (accepted > 0) {
+        feedback.textContent =
+          rejected > 0
+            ? `Queued ${accepted} download(s) (${rejected} rejected).`
+            : `Queued ${accepted} download(s).`;
+        area.value = "";
+      } else {
+        feedback.textContent = `No URLs queued (${rejected} rejected).`;
+      }
+    } else {
+      feedback.textContent = resp.error?.message ?? "Batch transfer failed.";
+    }
+    await refreshAll();
+  } catch (err) {
+    feedback.textContent = err instanceof Error ? err.message : "Batch transfer failed.";
+  } finally {
+    btn.disabled = false;
   }
-  await refreshAll();
 }
 
 async function handleSpeedLimitChange(): Promise<void> {

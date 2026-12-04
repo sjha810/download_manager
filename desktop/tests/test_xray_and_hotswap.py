@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from domain.enums import DownloadStatus
-from domain.exceptions import ValidationError
+from domain.exceptions import UnsafeUrlError, ValidationError
 from infrastructure.database.repositories import SettingsRepository
 from infrastructure.database.session import DatabaseManager
 from modules.xray.forensics import audit_file_bytes
@@ -64,6 +64,9 @@ def test_preflight_magic_byte_forensics_and_spoof_detection(tmp_path: Path) -> N
     try:
         with LocalTestServer() as srv:
             srv.state.files["/spoofed.pdf"] = b"MZ\x90\x00" + b"A" * 2048
+            with pytest.raises(UnsafeUrlError, match="spoofing|Trojan"):
+                svc.probe_url(f"{srv.base_url}/spoofed.pdf")
+            svc._settings.update(block_virus_links=False)
             info = svc.probe_url(f"{srv.base_url}/spoofed.pdf")
             assert info["risk_level"] == "HIGH_RISK"
             assert "Windows Executable" in info["magic_type"]

@@ -90,11 +90,16 @@ class AppConfig:
         ]
     )
 
-    # Notifications
+    # Notifications & Post-Queue Actions
     notify_on_complete: bool = True
     notify_on_fail: bool = True
     notify_on_queue_complete: bool = True
     notify_on_scheduled: bool = True
+    on_queue_complete_action: str = "none"  # none | notify | exit | sleep | shutdown
+
+    # Security Shield
+    block_virus_links: bool = True
+    scan_completed_with_antivirus: bool = True
 
     # Scheduler / Power
     pause_on_battery: bool = False

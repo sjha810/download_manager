@@ -86,7 +86,15 @@ class InspectorPanel(ttk.Frame):
         self._pbar = ttk.Progressbar(
             self, variable=self._progress_var, maximum=100.0, mode="determinate"
         )
-        self._pbar.pack(fill="x", pady=(0, 6))
+        self._pbar.pack(fill="x", pady=(0, 4))
+
+        # IDM-style parallel connection segment progress map
+        self._seg_canvas = tk.Canvas(
+            self, height=14, highlightthickness=0, bd=0, bg=palette.panel_bg
+        )
+        self._seg_canvas.pack(fill="x", pady=(0, 6))
+        self._last_seg_dl: DownloadEntity | None = None
+        self._seg_canvas.bind("<Configure>", lambda _e: self._draw_segments(self._last_seg_dl))
 
         info_grid = ttk.Frame(self, style="GlassPanel.TFrame")
         info_grid.pack(fill="x")
@@ -126,8 +134,46 @@ class InspectorPanel(ttk.Frame):
 
     def apply_palette(self, palette: ThemePalette) -> None:
         self._palette = palette
+        self._seg_canvas.configure(bg=palette.panel_bg)
+        self._draw_segments(self._last_seg_dl)
+
+    def _draw_segments(self, dl: DownloadEntity | None) -> None:
+        with contextlib.suppress(tk.TclError):
+            self._seg_canvas.delete("all")
+            w = max(120, self._seg_canvas.winfo_width())
+            h = 14
+            self._seg_canvas.create_rectangle(
+                0, 2, w, h - 2, fill=self._palette.card_bg, outline=self._palette.border
+            )
+            if dl is None:
+                return
+            segs = sorted(dl.segments, key=lambda s: s.segment_index)
+            if not segs:
+                fill_w = round((max(0.0, min(100.0, dl.progress)) / 100.0) * (w - 2))
+                if fill_w > 0:
+                    self._seg_canvas.create_rectangle(
+                        1, 3, 1 + fill_w, h - 3, fill=self._palette.accent, outline=""
+                    )
+                return
+            slot_w = max(4.0, (w - 2) / len(segs))
+            for idx, seg in enumerate(segs):
+                x0 = 1 + idx * slot_w
+                x1 = max(x0 + 2, x0 + slot_w - 2)
+                total = max(1, (seg.end_byte - seg.start_byte + 1))
+                frac = max(0.0, min(1.0, seg.downloaded_bytes / total))
+                if dl.progress >= 100.0:
+                    frac = 1.0
+                self._seg_canvas.create_rectangle(
+                    x0, 3, x1, h - 3, fill=self._palette.panel_bg, outline=""
+                )
+                if frac > 0:
+                    fx1 = x0 + (x1 - x0) * frac
+                    self._seg_canvas.create_rectangle(
+                        x0, 3, fx1, h - 3, fill=self._palette.accent, outline=""
+                    )
 
     def set_download(self, dl: DownloadEntity | None) -> None:
+        self._last_seg_dl = dl
         if dl is None or dl.id is None:
             self._current_id = None
             self._current_url = ""
@@ -138,6 +184,7 @@ class InspectorPanel(ttk.Frame):
             self._error_var.set("")
             self._progress_var.set(0.0)
             self._hash_result_var.set("SHA-256 / MD5: Select a downloaded file to verify")
+            self._draw_segments(None)
             return
 
         changed = self._current_id != dl.id
@@ -160,6 +207,7 @@ class InspectorPanel(ttk.Frame):
         self._url_var.set(dl.url[:110] + ("..." if len(dl.url) > 110 else ""))
         self._path_var.set(dl.save_path)
         self._error_var.set(f"Last Error: {dl.error_message}" if dl.error_message else "")
+        self._draw_segments(dl)
         if changed:
             self._hash_result_var.set("SHA-256 / MD5: Click 'Verify File Hash' to compute")
 

@@ -181,6 +181,22 @@ class SettingsDialog(tk.Toplevel):
             variable=self._vars["auto_extract_archives"],
         ).grid(row=7, column=0, columnspan=2, sticky="w", pady=2)
 
+        self._vars["block_virus_links"] = tk.BooleanVar(value=cfg.block_virus_links)
+        ttk.Checkbutton(
+            tab,
+            text="Block virus, dropper & spoofed malware links automatically (Shield)",
+            variable=self._vars["block_virus_links"],
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=2)
+
+        self._vars["scan_completed_with_antivirus"] = tk.BooleanVar(
+            value=cfg.scan_completed_with_antivirus
+        )
+        ttk.Checkbutton(
+            tab,
+            text="Scan completed files with Windows Defender / EICAR Shield",
+            variable=self._vars["scan_completed_with_antivirus"],
+        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=2)
+
     def _build_network_tab(self, nb: ttk.Notebook, cfg: AppConfig) -> None:
         tab = ttk.Frame(nb, padding=12)
         nb.add(tab, text="Network")
@@ -292,8 +308,22 @@ class SettingsDialog(tk.Toplevel):
             var = tk.BooleanVar(value=bool(getattr(cfg, key)))
             self._vars[key] = var
             ttk.Checkbutton(tab, text=label, variable=var).grid(
-                row=idx, column=0, sticky="w", pady=5
+                row=idx, column=0, columnspan=2, sticky="w", pady=5
             )
+
+        ttk.Label(tab, text="Action When All Queues Finish:").grid(
+            row=5, column=0, sticky="w", pady=(10, 4)
+        )
+        self._vars["on_queue_complete_action"] = tk.StringVar(
+            value=cfg.on_queue_complete_action
+        )
+        ttk.Combobox(
+            tab,
+            textvariable=self._vars["on_queue_complete_action"],
+            values=["none", "notify", "exit", "sleep", "shutdown"],
+            state="readonly",
+            width=16,
+        ).grid(row=5, column=1, sticky="w", padx=8, pady=(10, 4))
 
     def _build_advanced_tab(self, nb: ttk.Notebook, cfg: AppConfig) -> None:
         tab = ttk.Frame(nb, padding=12)

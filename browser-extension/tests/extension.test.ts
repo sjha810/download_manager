@@ -11,8 +11,12 @@ import {
 } from "../src/background/interception";
 import { classifyMediaUrl } from "../src/background/mediaDetector";
 import { NativeClient } from "../src/communication/nativeClient";
-import { isDownloadEligible } from "../src/security/validators";
-import { extractUrlsFromText } from "../src/security/validators";
+import {
+  extractUrlsFromText,
+  isDownloadEligible,
+  isSupportedHttpUrl,
+  isVirusOrMalwareUrl,
+} from "../src/security/validators";
 import { loadPendingPrompts, loadTransferHistory, saveSettings } from "../src/shared/storage";
 import { DEFAULT_EXTENSION_SETTINGS, ProtocolRequest } from "../src/shared/types";
 
@@ -316,5 +320,17 @@ describe("FluxDM Browser Extension Core", () => {
     expect(spd.ok).toBe(true);
     expect(spd.data.global_bandwidth_limit_kbps).toBe(1024);
     expect(seenTypes).toEqual(["probe_url", "set_speed_limit"]);
+  });
+
+  it("accepts universal FTP/FTPS/HTTP/HTTPS links while rejecting virus links", () => {
+    expect(isSupportedHttpUrl("https://cdn.example.com/archive.zip")).toBe(true);
+    expect(isSupportedHttpUrl("ftp://mirror.example.com/ubuntu.iso")).toBe(true);
+    expect(isSupportedHttpUrl("ftps://secure.example.com/backup.tar.gz")).toBe(true);
+
+    expect(isVirusOrMalwareUrl("https://secure.eicar.org/eicar.com.txt")).toBe(true);
+    expect(isVirusOrMalwareUrl("https://cdn.example.com/invoice.pdf.exe")).toBe(true);
+    expect(isVirusOrMalwareUrl("https://cdn.example.com/payload.scr")).toBe(true);
+    expect(isSupportedHttpUrl("https://cdn.example.com/invoice.pdf.exe")).toBe(false);
+    expect(isSupportedHttpUrl("javascript:alert(1)")).toBe(false);
   });
 });

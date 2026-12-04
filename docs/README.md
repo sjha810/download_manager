@@ -15,3 +15,5 @@
 13. [User Guide](USER_GUIDE.md)
 14. [Browser Compatibility](BROWSER_COMPATIBILITY.md)
 15. [Privacy Policy](PRIVACY_POLICY.md)
+16. [Folder Structure Reference (PDF)](FOLDER_STRUCTURE.pdf)
+17. [Complete Feature List (PDF)](FEATURE_LIST.pdf)
