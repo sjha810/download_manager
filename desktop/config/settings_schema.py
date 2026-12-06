@@ -95,6 +95,7 @@ class AppConfig:
     notify_on_fail: bool = True
     notify_on_queue_complete: bool = True
     notify_on_scheduled: bool = True
+    popup_on_download_start: bool = True
     on_queue_complete_action: str = "none"  # none | notify | exit | sleep | shutdown
 
     # Security Shield
@@ -108,6 +109,7 @@ class AppConfig:
     # Advanced
     log_level: str = "INFO"
     history_retention_days: int = 90
+    auto_pair_extensions: bool = True
     enable_local_api_fallback: bool = False
     local_api_port: int = 47832
 

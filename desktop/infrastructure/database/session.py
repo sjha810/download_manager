@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import logging
+import re
 import shutil
 import sqlite3
 from collections.abc import Iterator
@@ -21,15 +23,29 @@ logger = logging.getLogger(__name__)
 
 
 def _configure_sqlite_pragma(dbapi_connection: Any, _connection_record: Any) -> None:
-    """Enforce SQLite foreign keys, WAL mode, and reasonable busy timeout."""
+    """Enforce SQLite foreign keys, WAL mode, bounded cache, and busy timeout."""
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA cache_size=-2048")
+        cursor.execute("PRAGMA mmap_size=0")
         cursor.execute("PRAGMA busy_timeout=10000")
     finally:
         cursor.close()
+
+
+def _latest_migration_revision(migrations_dir: Path) -> str | None:
+    versions_dir = migrations_dir / "versions"
+    if not versions_dir.is_dir():
+        return None
+    py_files = sorted(p for p in versions_dir.glob("*.py") if p.name != "__init__.py")
+    if not py_files:
+        return None
+    text_body = py_files[-1].read_text(encoding="utf-8")
+    m = re.search(r'^revision(?:\s*:\s*[^=]+)?\s*=\s*["\']([^"\']+)["\']', text_body, re.M)
+    return m.group(1) if m else None
 
 
 class DatabaseManager:
@@ -70,6 +86,19 @@ class DatabaseManager:
                 "Restore from backup or move the corrupted file."
             )
         if migrations_dir is not None and migrations_dir.exists():
+            expected_rev = _latest_migration_revision(migrations_dir)
+            if expected_rev is not None:
+                try:
+                    with self._engine.connect() as conn:
+                        current_rev = conn.execute(
+                            text("SELECT version_num FROM alembic_version LIMIT 1")
+                        ).scalar()
+                        if current_rev == expected_rev:
+                            logger.debug("Database schema already at revision %s", current_rev)
+                            return
+                except Exception as exc:
+                    logger.debug("Fast revision check skipped; running Alembic: %s", exc)
+
             from alembic import command
             from alembic.config import Config
 
@@ -81,6 +110,7 @@ class DatabaseManager:
                 cfg.attributes["connection"] = conn
                 command.upgrade(cfg, "head")
             logger.info("Alembic migrations complete.")
+            gc.collect()
         else:
             logger.info("Creating schema directly via SQLAlchemy metadata.")
             Base.metadata.create_all(self._engine)

@@ -2,6 +2,7 @@ import { getBrowserRuntime } from "../adapters/browserAdapter";
 import {
   AuthState,
   BrowserTarget,
+  CURRENT_SETTINGS_VERSION,
   DEFAULT_EXTENSION_SETTINGS,
   ExtensionSettings,
   PendingPromptDownload,
@@ -18,14 +19,32 @@ export async function loadSettings(): Promise<ExtensionSettings> {
   const api = getBrowserRuntime();
   const data = await api.storageGet<Record<string, unknown>>([SETTINGS_KEY]);
   const stored = (data[SETTINGS_KEY] as Partial<ExtensionSettings> | undefined) ?? {};
-  return { ...DEFAULT_EXTENSION_SETTINGS, ...stored };
+  // Migrate legacy v1 installs where "ask" was the default so downloads start in FluxDM automatically.
+  if (
+    stored.settingsVersion === undefined &&
+    stored.interceptionMode === "ask"
+  ) {
+    const migrated: ExtensionSettings = {
+      ...DEFAULT_EXTENSION_SETTINGS,
+      ...stored,
+      interceptionMode: "automatic",
+      settingsVersion: CURRENT_SETTINGS_VERSION,
+    };
+    await api.storageSet({ [SETTINGS_KEY]: migrated });
+    return migrated;
+  }
+  return { ...DEFAULT_EXTENSION_SETTINGS, ...stored, settingsVersion: CURRENT_SETTINGS_VERSION };
 }
 
 export async function saveSettings(
   partial: Partial<ExtensionSettings>
 ): Promise<ExtensionSettings> {
   const current = await loadSettings();
-  const next: ExtensionSettings = { ...current, ...partial };
+  const next: ExtensionSettings = {
+    ...current,
+    ...partial,
+    settingsVersion: CURRENT_SETTINGS_VERSION,
+  };
   const api = getBrowserRuntime();
   await api.storageSet({ [SETTINGS_KEY]: next });
   return next;

@@ -16,7 +16,9 @@ function newRequestId(): string {
 }
 
 export class NativeClient {
-  async send<TResp = Record<string, unknown>>(
+  private autoPairInFlight: Promise<ProtocolResponse<{ auth_token?: string }>> | null = null;
+
+  private async dispatchRaw<TResp = Record<string, unknown>>(
     type: ProtocolMessageType,
     payload: Record<string, unknown> = {}
   ): Promise<ProtocolResponse<TResp>> {
@@ -61,6 +63,23 @@ export class NativeClient {
     }
   }
 
+  async send<TResp = Record<string, unknown>>(
+    type: ProtocolMessageType,
+    payload: Record<string, unknown> = {}
+  ): Promise<ProtocolResponse<TResp>> {
+    const resp = await this.dispatchRaw<TResp>(type, payload);
+    if (!resp.ok && resp.error?.code === "not_paired" && type !== "ping" && type !== "pair_request") {
+      const ping = await this.dispatchRaw<{ app_running?: boolean; auto_pair?: boolean }>("ping");
+      if (ping.ok && ping.data.app_running && ping.data.auto_pair) {
+        const paired = await this.autoPair();
+        if (paired.ok) {
+          return this.dispatchRaw<TResp>(type, payload);
+        }
+      }
+    }
+    return resp;
+  }
+
   private async sendViaLocalApi<TResp>(
     request: ProtocolRequest,
     port: number
@@ -87,6 +106,33 @@ export class NativeClient {
     }
   }
 
+  async autoPair(): Promise<ProtocolResponse<{ auth_token?: string }>> {
+    if (this.autoPairInFlight) {
+      return this.autoPairInFlight;
+    }
+    this.autoPairInFlight = (async () => {
+      const api = getBrowserRuntime();
+      const resp = await this.dispatchRaw<{ auth_token?: string }>("pair_request", {
+        auto_pair: true,
+        extension_id: api.getExtensionId(),
+        extension_version: "1.0.0",
+      });
+      if (resp.ok && resp.data.auth_token) {
+        await saveAuthState({
+          paired: true,
+          authToken: resp.data.auth_token,
+          browserName: api.target,
+        });
+      }
+      return resp;
+    })();
+    try {
+      return await this.autoPairInFlight;
+    } finally {
+      this.autoPairInFlight = null;
+    }
+  }
+
   async checkConnection(): Promise<{
     state: ConnectionState;
     errorMessage?: string;
@@ -96,7 +142,40 @@ export class NativeClient {
   }> {
     const api = getBrowserRuntime();
     const auth = await loadAuthState(api.target);
-    const ping = await this.send<{ app_running?: boolean; paired?: boolean }>("ping");
+
+    // Fast path: when already paired, query get_status directly (1 host spawn instead of 2)
+    if (auth.paired && auth.authToken) {
+      const status = await this.dispatchRaw<{
+        app_running?: boolean;
+        statistics?: Record<string, number>;
+        recent?: DesktopDownloadSummary[];
+        global_bandwidth_limit_kbps?: number;
+      }>("get_status");
+
+      if (status.ok) {
+        if (status.data.app_running === false) {
+          return { state: "app_not_running" };
+        }
+        return {
+          state: "connected",
+          statistics: status.data.statistics,
+          recent: status.data.recent,
+          globalBandwidthLimitKbps: status.data.global_bandwidth_limit_kbps,
+        };
+      }
+      if (status.error?.code !== "not_paired") {
+        return {
+          state: status.error?.code === "app_not_running" ? "app_not_running" : "connection_error",
+          errorMessage: status.error?.message,
+        };
+      }
+    }
+
+    const ping = await this.dispatchRaw<{
+      app_running?: boolean;
+      paired?: boolean;
+      auto_pair?: boolean;
+    }>("ping");
 
     if (!ping.ok) {
       return {
@@ -109,11 +188,19 @@ export class NativeClient {
       return { state: "app_not_running" };
     }
 
-    if (!auth.paired || !ping.data.paired) {
-      return { state: "not_paired" };
+    const updatedAuth = await loadAuthState(api.target);
+    if (!updatedAuth.paired || !ping.data.paired) {
+      if (ping.data.auto_pair) {
+        const auto = await this.autoPair();
+        if (!auto.ok) {
+          return { state: "not_paired" };
+        }
+      } else {
+        return { state: "not_paired" };
+      }
     }
 
-    const status = await this.send<{
+    const status = await this.dispatchRaw<{
       statistics?: Record<string, number>;
       recent?: DesktopDownloadSummary[];
       global_bandwidth_limit_kbps?: number;
@@ -146,7 +233,7 @@ export class NativeClient {
 
   async pair(pairingCode: string): Promise<ProtocolResponse<{ auth_token?: string }>> {
     const api = getBrowserRuntime();
-    const resp = await this.send<{ auth_token?: string }>("pair_request", {
+    const resp = await this.dispatchRaw<{ auth_token?: string }>("pair_request", {
       pairing_code: pairingCode.trim().toUpperCase(),
       extension_id: api.getExtensionId(),
       extension_version: "1.0.0",

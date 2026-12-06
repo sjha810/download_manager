@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import gc
 import logging
+import platform
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -108,6 +111,7 @@ class MainWindow:
         self._status_text_var = tk.StringVar(value="Ready")
         self._activity_var = tk.StringVar(value="No active transfers")
         self._live_snapshots: dict[int, ProgressSnapshot] = {}
+        self._cached_rows: dict[int, DownloadEntity] = {}
         self._search_after_id: str | None = None
         self._stats_cols: int = 0
         self._filter_stacked: bool | None = None
@@ -134,6 +138,27 @@ class MainWindow:
 
         self.refresh_downloads()
         self._schedule_ui_tick()
+        self.root.after(1500, self._trim_working_set)
+
+    @staticmethod
+    def _trim_working_set() -> None:
+        gc.collect()
+        if platform.system() == "Windows":
+            with contextlib.suppress(Exception):
+                from ctypes import wintypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+                kernel32.SetProcessWorkingSetSize.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_size_t,
+                    ctypes.c_size_t,
+                ]
+                kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+                max_sz = ctypes.c_size_t(-1).value
+                kernel32.SetProcessWorkingSetSize(
+                    kernel32.GetCurrentProcess(), max_sz, max_sz
+                )
 
     def _compute_icon_size(self, font_scale: float) -> int:
         dpi_factor = 1.0
@@ -194,6 +219,7 @@ class MainWindow:
         _tbtn("pause", "Pause All", self._pause_all)
         _tbtn("resume", "Resume All", self._resume_all)
         _tbtn("retry", "Retry Failed", self._retry_failed)
+        self._trash_btn = _tbtn("trash", "Move to Trash", self.trash_selected)
         _tbtn("delete", "Delete", self.delete_selected)
         _tbtn("import", "Import", self._import_list)
         _tbtn("export", "Export", self._export_list)
@@ -402,7 +428,8 @@ class MainWindow:
         self.root.bind("<Control-n>", lambda _e: self.open_add_dialog())
         self.root.bind("<Control-f>", lambda _e: self._focus_search())
         self.root.bind("<Control-a>", lambda _e: self._select_all_shortcut())
-        self.root.bind("<Delete>", lambda _e: self._delete_shortcut())
+        self.root.bind("<Delete>", lambda _e: self._delete_shortcut(permanent=False))
+        self.root.bind("<Shift-Delete>", lambda _e: self._delete_shortcut(permanent=True))
 
     def _focus_search(self) -> None:
         self._search_entry.focus_set()
@@ -412,9 +439,12 @@ class MainWindow:
         if self.root.focus_get() != self._search_entry:
             self.table.select_all()
 
-    def _delete_shortcut(self) -> None:
+    def _delete_shortcut(self, *, permanent: bool = False) -> None:
         if self.root.focus_get() != self._search_entry:
-            self.delete_selected()
+            if permanent or self._current_filter == "trash":
+                self.delete_selected()
+            else:
+                self.trash_selected()
 
     def _relayout_toolbar(self, event: tk.Event[Any]) -> None:
         if abs(event.width - self._toolbar_width) >= 12:
@@ -616,6 +646,18 @@ class MainWindow:
 
     def _on_filter_selected(self, filter_key: str) -> None:
         self._current_filter = filter_key
+        if filter_key == "trash":
+            self._trash_btn.configure(
+                text=" Restore",
+                image=self._icons.get("resume") or "",
+                command=self.restore_selected,
+            )
+        else:
+            self._trash_btn.configure(
+                text=" Move to Trash",
+                image=self._icons.get("trash") or "",
+                command=self.trash_selected,
+            )
         self.refresh_downloads()
 
     def refresh_downloads(self) -> None:
@@ -640,28 +682,39 @@ class MainWindow:
             include_trashed=include_trashed,
         )
 
-        # Merge freshest live progress snapshot values
+        # Merge freshest live progress snapshot values and prune terminal ones
+        active_ids: set[int] = set()
         merged: list[DownloadEntity] = []
         for dl in rows:
             if dl.id is not None and dl.id in self._live_snapshots:
                 snap = self._live_snapshots[dl.id]
-                dl.downloaded_size = snap.downloaded_size
-                if snap.file_size > 0:
-                    dl.file_size = snap.file_size
-                dl.progress = snap.progress
-                dl.speed = snap.speed_bps
-                dl.eta_seconds = snap.eta_seconds
-                dl.status = snap.status
+                if snap.status in (
+                    DownloadStatus.DOWNLOADING,
+                    DownloadStatus.PROBING,
+                    DownloadStatus.RETRYING,
+                    DownloadStatus.MERGING,
+                ):
+                    active_ids.add(dl.id)
+                    dl.downloaded_size = snap.downloaded_size
+                    if snap.file_size > 0:
+                        dl.file_size = snap.file_size
+                    dl.progress = snap.progress
+                    dl.speed = snap.speed_bps
+                    dl.eta_seconds = snap.eta_seconds
+                    dl.status = snap.status
             merged.append(dl)
 
+        for stale_id in [k for k in self._live_snapshots if k not in active_ids]:
+            self._live_snapshots.pop(stale_id, None)
+
+        self._cached_rows = {dl.id: dl for dl in merged if dl.id is not None}
         self.table.set_items(merged)
         self._refresh_stats()
         self._sync_inspector_selection()
 
     def _refresh_stats(self) -> None:
         stats = self._svc.get_statistics()
-        all_items = self._svc.list_downloads(include_trashed=False)
-        video_cnt = sum(1 for d in all_items if d.is_video)
+        video_cnt = int(stats.get("videos", 0))
         self.sidebar.update_counts({
             "all": int(stats["total"]),
             "downloading": int(stats["active"]),
@@ -698,7 +751,13 @@ class MainWindow:
         if self._closed:
             return
         self._drain_ui_events()
-        interval = max(100, int(self._settings.config.ui_refresh_interval_ms))
+        base_ms = max(100, int(self._settings.config.ui_refresh_interval_ms))
+        interval = base_ms
+        with contextlib.suppress(Exception):
+            if self.root.state() in ("withdrawn", "iconic"):
+                interval = max(1000, base_ms)
+            elif not self._live_snapshots:
+                interval = max(500, base_ms)
         self.root.after(interval, self._schedule_ui_tick)
 
     def _drain_ui_events(self) -> None:
@@ -710,6 +769,9 @@ class MainWindow:
             if ev.kind == "status" and ev.payload == "queue_exit":
                 self.root.after(200, self.quit_app)
                 return
+            if ev.kind == "status" and ev.payload == "popup_window":
+                self.show_window()
+                continue
             if ev.kind == "refresh":
                 needs_full_refresh = True
             elif ev.kind == "progress" and isinstance(ev.payload, ProgressSnapshot):
@@ -729,16 +791,26 @@ class MainWindow:
             for s in self._live_snapshots.values()
             if s.status == DownloadStatus.DOWNLOADING
         )
-        self.speed_graph.push_speed(total_speed)
-        self.stat_speed.set_value(format_speed(total_speed))
+        is_hidden = False
+        with contextlib.suppress(Exception):
+            is_hidden = self.root.state() in ("withdrawn", "iconic")
+        if not is_hidden:
+            self.speed_graph.push_speed(total_speed)
+            self.stat_speed.set_value(format_speed(total_speed))
         if self._drop_window is not None and self._drop_window.winfo_exists():
             self._drop_window.update_speed(total_speed)
 
         if needs_full_refresh:
             self.refresh_downloads()
+            if not self._live_snapshots:
+                self._trim_working_set()
         elif latest_per_dl:
             for dl_id, snap in latest_per_dl.items():
-                dl = self._svc.get_download(dl_id)
+                dl = self._cached_rows.get(dl_id)
+                if dl is None:
+                    dl = self._svc.get_download(dl_id)
+                    if dl is not None:
+                        self._cached_rows[dl_id] = dl
                 if dl is not None:
                     dl.downloaded_size = snap.downloaded_size
                     if snap.file_size > 0:
@@ -921,7 +993,7 @@ class MainWindow:
             menu.add_command(label="Restore from Trash", command=self.restore_selected)
             menu.add_command(label="Delete Permanently", command=self.delete_selected)
         else:
-            menu.add_command(label="Move to Trash", command=self.trash_selected)
+            menu.add_command(label="Move to Trash (Soft Delete)", command=self.trash_selected)
             menu.add_command(label="Delete Permanently", command=self.delete_selected)
 
     def _safe_action(self, fn: Any, *args: Any, **kwargs: Any) -> None:
@@ -1090,15 +1162,29 @@ class MainWindow:
         ids = self.table.selected_ids()
         if not ids:
             return
-        confirm = messagebox.askyesno(
-            "Confirm Delete",
-            f"Remove {len(ids)} selected download(s) permanently?\n"
-            "(Files on disk will also be deleted if you choose Yes below — "
-            "click No to cancel.)",
-            parent=self.root,
-        )
-        if not confirm:
-            return
+        if self._current_filter != "trash":
+            choice = messagebox.askyesnocancel(
+                "Delete Selected Downloads",
+                f"Move {len(ids)} selected download(s) to Trash (Soft Delete)?\n\n"
+                "Yes = Move to Trash (recoverable)\n"
+                "No = Delete Permanently\n"
+                "Cancel = Keep",
+                parent=self.root,
+            )
+            if choice is None:
+                return
+            if choice is True:
+                self.trash_selected()
+                return
+        else:
+            confirm = messagebox.askyesno(
+                "Confirm Permanent Delete",
+                f"Permanently delete {len(ids)} selected download(s) from Trash?",
+                parent=self.root,
+            )
+            if not confirm:
+                return
+
         del_disk = messagebox.askyesno(
             "Delete Files from Disk?",
             "Also delete the downloaded file(s) from disk?",
@@ -1255,14 +1341,28 @@ class MainWindow:
             logger.debug("System tray initialization skipped", exc_info=True)
             self._tray_icon = None
 
+    def _clear_topmost(self) -> None:
+        if not self._closed:
+            with contextlib.suppress(Exception):
+                self.root.attributes("-topmost", False)
+
     def show_window(self) -> None:
         self.root.deiconify()
+        with contextlib.suppress(Exception):
+            if self.root.state() == "iconic":
+                self.root.state("normal")
         self.root.lift()
-        self.root.focus_force()
+        with contextlib.suppress(Exception):
+            # Temporarily toggle -topmost so Windows brings FluxDM above the active browser window
+            self.root.attributes("-topmost", True)
+            self.root.after(150, self._clear_topmost)
+        with contextlib.suppress(Exception):
+            self.root.focus_force()
 
     def _on_window_close(self) -> None:
         if self._settings.config.minimize_to_tray and self._tray_icon is not None:
             self.root.withdraw()
+            self._trim_working_set()
             return
         self.quit_app()
 

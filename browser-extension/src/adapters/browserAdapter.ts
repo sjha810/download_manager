@@ -17,6 +17,7 @@ export interface BrowserAdapter {
   removeAllContextMenus(): Promise<void>;
   openOptionsPage(): Promise<void>;
   setBadgeText(text: string): Promise<void>;
+  openPromptPopup?(): Promise<void>;
   grabActiveTabLinks(): Promise<string[]>;
 }
 
@@ -168,6 +169,48 @@ class WebExtensionAdapter implements BrowserAdapter {
     const actionApi = this.api.action ?? (this.api as unknown as { browserAction?: typeof chrome.action }).browserAction;
     if (!actionApi) return;
     await actionApi.setBadgeText({ text });
+  }
+
+  async openPromptPopup(): Promise<void> {
+    const actionApi = this.api.action as
+      | (typeof chrome.action & { openPopup?: () => Promise<void> })
+      | undefined;
+    if (actionApi?.openPopup) {
+      try {
+        await actionApi.openPopup();
+        return;
+      } catch {
+        // Fallback to compact popup window if action.openPopup requires a focused gesture
+      }
+    }
+    const windowsApi = (
+      this.api as unknown as {
+        windows?: {
+          create: (
+            createData: {
+              url: string;
+              type: "popup";
+              width: number;
+              height: number;
+              focused: boolean;
+            },
+            cb?: () => void
+          ) => void;
+        };
+      }
+    ).windows;
+    if (windowsApi?.create) {
+      const popupUrl = this.api.runtime.getURL("popup/popup.html");
+      await new Promise<void>((resolve) => {
+        windowsApi.create(
+          { url: popupUrl, type: "popup", width: 430, height: 580, focused: true },
+          () => {
+            void this.api.runtime.lastError;
+            resolve();
+          }
+        );
+      });
+    }
   }
 
   async grabActiveTabLinks(): Promise<string[]> {

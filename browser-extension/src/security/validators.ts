@@ -75,7 +75,43 @@ export function extractUrlsFromText(text: string): string[] {
   return urls;
 }
 
-export function extractExtensionFromUrlOrName(url: string, filename?: string): string {
+const MIME_EXTENSION_MAP: Record<string, string> = {
+  "application/zip": ".zip",
+  "application/x-zip-compressed": ".zip",
+  "application/x-rar-compressed": ".rar",
+  "application/vnd.rar": ".rar",
+  "application/x-7z-compressed": ".7z",
+  "application/x-tar": ".tar",
+  "application/gzip": ".gz",
+  "application/x-gzip": ".gz",
+  "application/x-iso9660-image": ".iso",
+  "application/x-msdownload": ".exe",
+  "application/vnd.microsoft.portable-executable": ".exe",
+  "application/x-msi": ".msi",
+  "application/x-apple-diskimage": ".dmg",
+  "application/vnd.debian.binary-package": ".deb",
+  "application/vnd.android.package-archive": ".apk",
+  "application/pdf": ".pdf",
+  "application/msword": ".doc",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.ms-excel": ".xls",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "video/mp4": ".mp4",
+  "video/x-matroska": ".mkv",
+  "video/webm": ".webm",
+  "audio/mpeg": ".mp3",
+  "audio/mp3": ".mp3",
+  "audio/flac": ".flac",
+  "audio/mp4": ".m4a",
+  "application/octet-stream": ".bin",
+  "binary/octet-stream": ".bin",
+};
+
+export function extractExtensionFromUrlOrName(
+  url: string,
+  filename?: string,
+  mimeType?: string
+): string {
   const target = (filename && filename.trim()) || "";
   const check = (candidate: string): string => {
     const clean = candidate.split("?")[0]?.split("#")[0] ?? "";
@@ -86,7 +122,12 @@ export function extractExtensionFromUrlOrName(url: string, filename?: string): s
     }
     return "";
   };
-  return check(target) || check(url);
+  const fromNameOrUrl = check(target) || check(url);
+  if (fromNameOrUrl) {
+    return fromNameOrUrl;
+  }
+  const cleanMime = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  return MIME_EXTENSION_MAP[cleanMime] ?? "";
 }
 
 export function isDomainExcluded(rawUrl: string, excludedDomains: string[]): boolean {
@@ -110,6 +151,8 @@ export function isDownloadEligible(
     url: string;
     filename?: string;
     fileSize?: number;
+    mimeType?: string;
+    fromBrowserDownload?: boolean;
   },
   settings: ExtensionSettings
 ): boolean {
@@ -139,17 +182,27 @@ export function isDownloadEligible(
   }
 
   if (settings.extensionFilters.length > 0) {
-    const ext = extractExtensionFromUrlOrName(params.url, params.filename);
-    if (!ext) {
-      return false;
-    }
     const allowed = new Set(
       settings.extensionFilters.map((e) => {
         const clean = e.trim().toLowerCase();
         return clean.startsWith(".") ? clean : `.${clean}`;
       })
     );
-    return allowed.has(ext);
+    if (allowed.has("*") || allowed.has(".*")) {
+      return true;
+    }
+    const ext = extractExtensionFromUrlOrName(params.url, params.filename, params.mimeType);
+    if (!ext) {
+      return false;
+    }
+    if (allowed.has(ext)) {
+      return true;
+    }
+    // Generic binary attachment from browser download pipeline (e.g. application/octet-stream)
+    if (params.fromBrowserDownload && ext === ".bin") {
+      return true;
+    }
+    return false;
   }
 
   return true;

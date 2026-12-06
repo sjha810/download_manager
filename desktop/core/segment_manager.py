@@ -128,7 +128,7 @@ def merge_segments(
     target_path: Path,
     *,
     expected_size: int,
-    chunk_size: int = 1024 * 1024,
+    chunk_size: int = 256 * 1024,
 ) -> None:
     """Verify segment part files and stream-merge them atomically into `target_path`."""
     ordered = sorted(segments, key=lambda s: s.segment_index)

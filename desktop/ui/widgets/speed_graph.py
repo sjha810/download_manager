@@ -26,6 +26,8 @@ class SpeedGraph(tk.Canvas):
         self._samples: deque[float] = deque([0.0] * max_points, maxlen=max_points)
         self._palette = palette
         self._paused = False
+        self._all_zero = True
+        self._idle_drawn = False
         self._last_updated = "--:--:--"
         self.bind("<Configure>", lambda _e: self.redraw())
         self.bind("<Button-1>", lambda _e: self.toggle_paused())
@@ -47,12 +49,17 @@ class SpeedGraph(tk.Canvas):
     def push_speed(self, speed_bps: float) -> None:
         if self._paused:
             return
-        self._samples.append(max(0.0, float(speed_bps)))
+        val = max(0.0, float(speed_bps))
+        if val == 0.0 and self._all_zero and self._idle_drawn:
+            return
+        self._samples.append(val)
+        self._all_zero = not any(self._samples)
         self._last_updated = datetime.now().strftime("%H:%M:%S")
         self.redraw()
 
     def redraw(self) -> None:
         self.delete("all")
+        self._idle_drawn = True
         w = max(120, self.winfo_width())
         h = max(60, self.winfo_height())
         narrow = w < 480

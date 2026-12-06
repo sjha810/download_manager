@@ -138,6 +138,39 @@ def test_main_window_renders_and_updates_without_blocking(tmp_path: Path) -> Non
     win.toggle_theme()
     root.update_idletasks()
     assert win.stat_total.value_lbl.cget("text") == "2"
+
+    # Soft delete (Move to Trash) & Restore from Trash via toolbar actions
+    first_iid = win.table.tree.get_children("")[0]
+    first_id = int(first_iid)
+    win.table.tree.selection_set(first_iid)
+    win.trash_selected()
+    trashed = dl_svc.get_download(first_id)
+    assert trashed is not None and trashed.status == DownloadStatus.TRASHED
+    win._on_filter_selected("trash")
+    assert "Restore" in win._trash_btn.cget("text")
+    win.table.tree.selection_set(win.table.tree.get_children("")[0])
+    win.restore_selected()
+    restored = dl_svc.get_download(first_id)
+    assert restored is not None and restored.status != DownloadStatus.TRASHED
+    win._on_filter_selected("all")
+    assert "Trash" in win._trash_btn.cget("text")
+
+    # Verify popup_window event invokes show_window cleanly
+    from services.download_service import UiEvent
+
+    show_calls = 0
+    orig_show = win.show_window
+
+    def _spy_show() -> None:
+        nonlocal show_calls
+        show_calls += 1
+        orig_show()
+
+    win.show_window = _spy_show  # type: ignore[method-assign]
+    dl_svc._push_ui_event(UiEvent(kind="status", payload="popup_window"))
+    win._drain_ui_events()
+    assert show_calls == 1
+
     win.quit_app()
     dl_svc.stop_background_services()
     db.close()
@@ -255,6 +288,69 @@ def test_advanced_service_features(tmp_path: Path) -> None:
     assert second.id is not None
     dl_svc._dl_repo.update_fields(second.id, status=DownloadStatus.FAILED)
     assert dl_svc.retry_all_failed() == 1
+
+    dl_svc.stop_background_services()
+    db.close()
+
+
+def test_popup_on_download_start_triggers_window_raise(tmp_path: Path) -> None:
+    import base64
+
+    from native_host.protocol import NativeMessage
+
+    db = DatabaseManager(tmp_path / "popup_test.db")
+    db.initialize(migrations_dir=Path(__file__).resolve().parents[1] / "migrations")
+    settings = SettingsService(SettingsRepository(db), base_dir=tmp_path)
+    settings.update(
+        minimize_to_tray=False,
+        notify_on_complete=False,
+        notify_on_fail=False,
+        allow_private_network_urls=True,
+        popup_on_download_start=True,
+    )
+    dl_svc = DownloadService(db, settings)
+    opened_calls = 0
+
+    def _on_open() -> None:
+        nonlocal opened_calls
+        opened_calls += 1
+
+    browser_mgr = BrowserIntegrationManager(
+        BrowserIntegrationRepository(db), dl_svc, on_open_desktop=_on_open
+    )
+    code = browser_mgr.get_active_pairing_code()
+    _, token = browser_mgr.pair_browser(
+        browser_name="chrome", extension_id="ext-popup-test", pairing_code=code
+    )
+    data_b64 = base64.b64encode(b"auto-popup-payload").decode("ascii")
+
+    resp = browser_mgr.handle_message(
+        NativeMessage(
+            version="1.0",
+            msg_type="add_download",
+            request_id="req-pop-1",
+            browser_name="chrome",
+            auth_token=token,
+            payload={"url": f"data:text/plain;base64,{data_b64}", "filename": "pop.txt"},
+        )
+    )
+    assert resp["ok"] is True
+    assert opened_calls == 1
+
+    # Respects disabling popup_on_download_start
+    settings.update(popup_on_download_start=False)
+    resp2 = browser_mgr.handle_message(
+        NativeMessage(
+            version="1.0",
+            msg_type="add_download",
+            request_id="req-pop-2",
+            browser_name="chrome",
+            auth_token=token,
+            payload={"url": f"data:text/plain;base64,{data_b64}", "filename": "pop2.txt"},
+        )
+    )
+    assert resp2["ok"] is True
+    assert opened_calls == 1
 
     dl_svc.stop_background_services()
     db.close()

@@ -514,19 +514,23 @@ class DownloadEngine:
             segment_bytes[seg.segment_index] = on_disk
 
         pending_segments = [s for s in segments if s.downloaded_bytes < s.total_bytes]
+        total_dl = sum(segment_bytes.values())
         last_db_flush = time.monotonic()
+        last_ui_emit = 0.0
 
         def report_chunk(seg_idx: int, new_seg_bytes: int, delta: int) -> None:
-            nonlocal last_db_flush
+            nonlocal last_db_flush, last_ui_emit, total_dl
             tracker.record(delta)
             with progress_lock:
                 segment_bytes[seg_idx] = new_seg_bytes
-                total_dl = sum(segment_bytes.values())
+                total_dl += delta
                 now = time.monotonic()
-                speed, eta = tracker.get_speed_and_eta(total_dl, file_size)
-                pct = min(100.0, (total_dl / file_size) * 100.0) if file_size > 0 else 0.0
-                if now - last_db_flush >= DEFAULT_DB_PROGRESS_FLUSH_INTERVAL_SEC:
+                db_due = (now - last_db_flush) >= DEFAULT_DB_PROGRESS_FLUSH_INTERVAL_SEC
+                ui_due = (now - last_ui_emit) >= 0.1 or total_dl >= file_size
+                if db_due:
                     last_db_flush = now
+                    pct = min(100.0, (total_dl / file_size) * 100.0) if file_size > 0 else 0.0
+                    speed, eta = tracker.get_speed_and_eta(total_dl, file_size)
                     self._repo.update_fields(
                         download_id,
                         downloaded_size=total_dl,
@@ -536,18 +540,22 @@ class DownloadEngine:
                     self._repo.update_segment(
                         download_id, seg_idx, downloaded_bytes=new_seg_bytes
                     )
-                self._emit_snapshot(
-                    ProgressSnapshot(
-                        download_id=download_id,
-                        status=DownloadStatus.DOWNLOADING,
-                        downloaded_size=total_dl,
-                        file_size=file_size,
-                        progress=pct,
-                        speed_bps=speed,
-                        eta_seconds=eta,
-                        active_segments=len(pending_segments),
+                if ui_due:
+                    last_ui_emit = now
+                    pct = min(100.0, (total_dl / file_size) * 100.0) if file_size > 0 else 0.0
+                    speed, eta = tracker.get_speed_and_eta(total_dl, file_size)
+                    self._emit_snapshot(
+                        ProgressSnapshot(
+                            download_id=download_id,
+                            status=DownloadStatus.DOWNLOADING,
+                            downloaded_size=total_dl,
+                            file_size=file_size,
+                            progress=pct,
+                            speed_bps=speed,
+                            eta_seconds=eta,
+                            active_segments=len(pending_segments),
+                        )
                     )
-                )
 
         def run_segment(seg: DownloadSegmentEntity) -> None:
             self._download_single_segment(
@@ -798,6 +806,7 @@ class DownloadEngine:
                     downloaded = existing_bytes
                     last_flush = time.monotonic()
 
+                    last_ui_emit = 0.0
                     with part_path.open(mode) as fh:
                         for chunk in resp.iter_bytes(chunk_size=DEFAULT_STREAM_READ_CHUNK_BYTES):
                             if ctrl.stop_event.is_set():
@@ -817,33 +826,40 @@ class DownloadEngine:
                                 )
 
                             tracker.record(len(chunk))
-                            speed, eta = tracker.get_speed_and_eta(downloaded, file_size)
-                            pct = (
-                                min(100.0, (downloaded / file_size) * 100.0)
-                                if file_size > 0
-                                else 0.0
-                            )
                             now = time.monotonic()
-                            if now - last_flush >= DEFAULT_DB_PROGRESS_FLUSH_INTERVAL_SEC:
-                                last_flush = now
-                                self._repo.update_fields(
-                                    download_id,
-                                    downloaded_size=downloaded,
-                                    progress=pct,
-                                    speed=speed,
-                                )
-                            self._emit_snapshot(
-                                ProgressSnapshot(
-                                    download_id=download_id,
-                                    status=DownloadStatus.DOWNLOADING,
-                                    downloaded_size=downloaded,
-                                    file_size=file_size,
-                                    progress=pct,
-                                    speed_bps=speed,
-                                    eta_seconds=eta,
-                                    active_segments=1,
-                                )
+                            db_due = (now - last_flush) >= DEFAULT_DB_PROGRESS_FLUSH_INTERVAL_SEC
+                            ui_due = (now - last_ui_emit) >= 0.1 or (
+                                file_size > 0 and downloaded >= file_size
                             )
+                            if db_due or ui_due:
+                                speed, eta = tracker.get_speed_and_eta(downloaded, file_size)
+                                pct = (
+                                    min(100.0, (downloaded / file_size) * 100.0)
+                                    if file_size > 0
+                                    else 0.0
+                                )
+                                if db_due:
+                                    last_flush = now
+                                    self._repo.update_fields(
+                                        download_id,
+                                        downloaded_size=downloaded,
+                                        progress=pct,
+                                        speed=speed,
+                                    )
+                                if ui_due:
+                                    last_ui_emit = now
+                                    self._emit_snapshot(
+                                        ProgressSnapshot(
+                                            download_id=download_id,
+                                            status=DownloadStatus.DOWNLOADING,
+                                            downloaded_size=downloaded,
+                                            file_size=file_size,
+                                            progress=pct,
+                                            speed_bps=speed,
+                                            eta_seconds=eta,
+                                            active_segments=1,
+                                        )
+                                    )
                         fh.flush()
                         os.fsync(fh.fileno())
 

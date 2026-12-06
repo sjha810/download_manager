@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import platform
 import sys
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from infrastructure.database.session import DatabaseManager
 from infrastructure.logging_setup import configure_logging
 from modules.browser_integration.local_api import LocalBridgeServer
 from modules.browser_integration.manager import BrowserIntegrationManager
+from native_host.installer.registry import auto_register_installed_browsers
 from services.download_service import DownloadService
 from services.settings_service import SettingsService
 from ui.windows.main_window import MainWindow
@@ -69,6 +71,21 @@ def run_application(*, base_dir: Path | None = None, headless: bool = False) -> 
             allow_extension_origins=settings_service.config.enable_local_api_fallback,
         )
         bridge.start()
+        if (
+            base_dir is None
+            and not headless
+            and platform.system() == "Windows"
+            and settings_service.config.auto_pair_extensions
+        ):
+            try:
+                updated_browsers = auto_register_installed_browsers(app_dir / "native_hosts")
+                if updated_browsers:
+                    logger.info(
+                        "Auto-registered native messaging host for: %s",
+                        ", ".join(updated_browsers),
+                    )
+            except Exception as exc:
+                logger.debug("Auto-registration of native host skipped: %s", exc)
         download_service.start_background_services()
     except Exception:
         logger.exception("Fatal error during FluxDM initialization")

@@ -40,12 +40,28 @@ class FlightReport:
 class FlightRecorder:
     """Thread-safe in-memory telemetry ring buffer per download."""
 
-    def __init__(self, *, max_events_per_download: int = 120) -> None:
+    def __init__(
+        self, *, max_events_per_download: int = 80, max_downloads: int = 100
+    ) -> None:
         self._max_events = max(20, max_events_per_download)
+        self._max_downloads = max(10, max_downloads)
         self._lock = threading.Lock()
         self._events: dict[int, deque[FlightEvent]] = {}
         self._peak_kbps: dict[int, float] = {}
         self._last_status: dict[int, str] = {}
+
+    def clear_download(self, download_id: int) -> None:
+        with self._lock:
+            self._events.pop(download_id, None)
+            self._peak_kbps.pop(download_id, None)
+            self._last_status.pop(download_id, None)
+
+    def _evict_if_needed_locked(self) -> None:
+        while len(self._events) > self._max_downloads:
+            oldest_id = next(iter(self._events))
+            self._events.pop(oldest_id, None)
+            self._peak_kbps.pop(oldest_id, None)
+            self._last_status.pop(oldest_id, None)
 
     def record(
         self,
@@ -67,6 +83,7 @@ class FlightRecorder:
             if buf is None:
                 buf = deque(maxlen=self._max_events)
                 self._events[download_id] = buf
+                self._evict_if_needed_locked()
             buf.append(evt)
             if kbps > self._peak_kbps.get(download_id, 0.0):
                 self._peak_kbps[download_id] = kbps
@@ -83,6 +100,7 @@ class FlightRecorder:
                 if buf is None:
                     buf = deque(maxlen=self._max_events)
                     self._events[download_id] = buf
+                    self._evict_if_needed_locked()
                 buf.append(
                     FlightEvent(
                         timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),

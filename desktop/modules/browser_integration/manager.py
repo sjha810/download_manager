@@ -105,6 +105,34 @@ class BrowserIntegrationManager:
         logger.info("Paired browser '%s' (extension_id=%s)", browser_name, extension_id)
         return entity, raw_token
 
+    def auto_pair_browser(
+        self,
+        *,
+        browser_name: str,
+        extension_id: str | None,
+    ) -> tuple[BrowserIntegrationEntity, str]:
+        """Automatically pair an authorized native-messaging extension unless revoked."""
+        existing = self._repo.get_by_browser(browser_name)
+        if existing is not None:
+            ent, _, _ = existing
+            if ent.connection_status == ConnectionStatus.REVOKED and not ent.enabled:
+                raise AuthenticationError(
+                    f"Browser '{browser_name}' access was revoked. Re-pair or regenerate."
+                )
+
+        raw_token = secrets.token_urlsafe(32)
+        salt_hex = secrets.token_hex(16)
+        token_hash = _hash_token(raw_token, salt_hex)
+        entity = self._repo.upsert_pairing(
+            browser_name=browser_name,
+            extension_id=extension_id,
+            token_hash=token_hash,
+            token_salt=salt_hex,
+            status=ConnectionStatus.PAIRED,
+        )
+        logger.info("Auto-paired browser '%s' (extension_id=%s)", browser_name, extension_id)
+        return entity, raw_token
+
     def authenticate(self, browser_name: str, token: str | None) -> BrowserIntegrationEntity:
         """Verify extension auth token using constant-time PBKDF2 comparison."""
         if not token:
@@ -164,14 +192,49 @@ class BrowserIntegrationManager:
                     "app": "FluxDM",
                     "app_running": True,
                     "paired": paired,
+                    "auto_pair": bool(self._dl_service._settings.config.auto_pair_extensions),
                 },
             )
 
         if msg.msg_type == "pair_request":
-            code = str(msg.payload.get("pairing_code") or "")
             ext_id = msg.payload.get("extension_id")
             if ext_id is not None:
                 ext_id = str(ext_id)[:128]
+            auto_req = bool(msg.payload.get("auto_pair"))
+            if auto_req:
+                if not self._dl_service._settings.config.auto_pair_extensions:
+                    return build_response(
+                        request_id=msg.request_id,
+                        ok=False,
+                        msg_type="pair_request",
+                        error_code="pairing_failed",
+                        error_message="Automatic extension pairing is disabled in FluxDM settings.",
+                    )
+                try:
+                    entity, token = self.auto_pair_browser(
+                        browser_name=msg.browser_name,
+                        extension_id=ext_id,
+                    )
+                    return build_response(
+                        request_id=msg.request_id,
+                        ok=True,
+                        msg_type="pair_request",
+                        data={
+                            "browser_name": entity.browser_name,
+                            "auth_token": token,
+                            "status": entity.connection_status.value,
+                            "auto_paired": True,
+                        },
+                    )
+                except AuthenticationError as exc:
+                    return build_response(
+                        request_id=msg.request_id,
+                        ok=False,
+                        msg_type="pair_request",
+                        error_code="pairing_failed",
+                        error_message=str(exc),
+                    )
+            code = str(msg.payload.get("pairing_code") or "")
             try:
                 entity, token = self.pair_browser(
                     browser_name=msg.browser_name,
@@ -446,6 +509,13 @@ class BrowserIntegrationManager:
                 transfer_status=TransferStatus.ACCEPTED,
                 download_id=dl.id,
             )
+            if (
+                dl.id is not None
+                and self._dl_service._settings.config.popup_on_download_start
+                and callable(self._on_open_desktop)
+            ):
+                self._dl_service.mark_popup_shown(dl.id)
+                self._on_open_desktop()
             return build_response(
                 request_id=msg.request_id,
                 ok=True,

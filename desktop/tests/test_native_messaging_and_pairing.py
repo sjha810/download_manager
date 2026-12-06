@@ -141,6 +141,64 @@ def test_pairing_token_hashing_auth_and_revocation(tmp_path: Path) -> None:
     db.close()
 
 
+def test_auto_pair_extensions_and_revocation_guard(tmp_path: Path) -> None:
+    db, dl_svc, br_mgr = _setup_browser_stack(tmp_path)
+
+    ping_resp = br_mgr.handle_message(
+        validate_message_envelope({
+            "version": "1.0",
+            "type": "ping",
+            "request_id": "ap-1",
+            "browser_name": "edge",
+            "payload": {},
+        })
+    )
+    assert ping_resp["ok"] is True
+    assert ping_resp["data"]["auto_pair"] is True
+
+    auto_ok = br_mgr.handle_message(
+        validate_message_envelope({
+            "version": "1.0",
+            "type": "pair_request",
+            "request_id": "ap-2",
+            "browser_name": "edge",
+            "payload": {"auto_pair": True, "extension_id": "edge-ext-1"},
+        })
+    )
+    assert auto_ok["ok"] is True
+    token = auto_ok["data"]["auth_token"]
+    assert isinstance(token, str) and len(token) >= 20
+
+    # Revoked browser cannot bypass revocation via auto_pair
+    br_mgr.revoke_browser("edge")
+    auto_revoked = br_mgr.handle_message(
+        validate_message_envelope({
+            "version": "1.0",
+            "type": "pair_request",
+            "request_id": "ap-3",
+            "browser_name": "edge",
+            "payload": {"auto_pair": True, "extension_id": "edge-ext-1"},
+        })
+    )
+    assert auto_revoked["ok"] is False
+
+    # Disabled setting blocks auto_pair
+    dl_svc._settings.update(auto_pair_extensions=False)
+    auto_disabled = br_mgr.handle_message(
+        validate_message_envelope({
+            "version": "1.0",
+            "type": "pair_request",
+            "request_id": "ap-4",
+            "browser_name": "brave",
+            "payload": {"auto_pair": True, "extension_id": "brave-ext-1"},
+        })
+    )
+    assert auto_disabled["ok"] is False
+
+    dl_svc.stop_background_services()
+    db.close()
+
+
 def test_stdio_native_host_end_to_end_via_local_bridge(tmp_path: Path) -> None:
     with LocalTestServer() as srv:
         srv.state.files["/ext_file.zip"] = b"ZIPPAYLOAD" * 100

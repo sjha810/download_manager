@@ -17,7 +17,12 @@ import {
   isSupportedHttpUrl,
   isVirusOrMalwareUrl,
 } from "../src/security/validators";
-import { loadPendingPrompts, loadTransferHistory, saveSettings } from "../src/shared/storage";
+import {
+  loadPendingPrompts,
+  loadSettings,
+  loadTransferHistory,
+  saveSettings,
+} from "../src/shared/storage";
 import { DEFAULT_EXTENSION_SETTINGS, ProtocolRequest } from "../src/shared/types";
 
 class MockBrowserAdapter implements BrowserAdapter {
@@ -28,6 +33,7 @@ class MockBrowserAdapter implements BrowserAdapter {
   startedDownloads: Array<{ url: string; filename?: string }> = [];
   notifications: Array<{ title: string; message: string }> = [];
   badge = "";
+  popupOpenedCount = 0;
   nativeResponder: (req: ProtocolRequest) => Record<string, unknown> = () => ({
     version: "1.0",
     request_id: "1",
@@ -75,6 +81,9 @@ class MockBrowserAdapter implements BrowserAdapter {
   async openOptionsPage(): Promise<void> {}
   async setBadgeText(text: string): Promise<void> {
     this.badge = text;
+  }
+  async openPromptPopup(): Promise<void> {
+    this.popupOpenedCount += 1;
   }
   async grabActiveTabLinks(): Promise<string[]> {
     return ["https://example.com/grabbed-1.zip", "https://example.com/grabbed-2.mp4"];
@@ -199,6 +208,7 @@ describe("FluxDM Browser Extension Core", () => {
     );
     expect(outcome).toBe("prompted");
     expect(adapter.cancelledIds).toContain(99);
+    expect(adapter.popupOpenedCount).toBe(1);
     const prompts = await loadPendingPrompts();
     expect(prompts.length).toBe(1);
 
@@ -332,5 +342,123 @@ describe("FluxDM Browser Extension Core", () => {
     expect(isVirusOrMalwareUrl("https://cdn.example.com/payload.scr")).toBe(true);
     expect(isSupportedHttpUrl("https://cdn.example.com/invoice.pdf.exe")).toBe(false);
     expect(isSupportedHttpUrl("javascript:alert(1)")).toBe(false);
+  });
+
+  it("intercepts dynamic web-button downloads resolved via finalUrl, filename, or MIME type", async () => {
+    await saveSettings({ interceptionMode: "automatic", autoInterceptEnabled: true });
+
+    let capturedUrl = "";
+    adapter.nativeResponder = (req) => {
+      if (req.type === "add_download") {
+        capturedUrl = String((req.payload as { url?: string }).url ?? "");
+      }
+      return {
+        version: "1.0",
+        request_id: req.request_id,
+        type: req.type,
+        ok: true,
+        data: { transfer_id: 9, download_id: 42, filename: "release.exe", status: "queued" },
+      };
+    };
+
+    // Dynamic URL with no extension in URL, resolved by finalUrl + filename / mime
+    const res = await handleBrowserDownloadCreated(
+      {
+        id: 101,
+        url: "https://site.example.com/download?id=999",
+        finalUrl: "https://cdn.example.com/files/download?token=xyz",
+        filename: "release.exe",
+        mime: "application/x-msdownload",
+      },
+      client
+    );
+    expect(res).toBe("transferred");
+    expect(capturedUrl).toBe("https://cdn.example.com/files/download?token=xyz");
+    expect(adapter.cancelledIds).toContain(101);
+
+    // Generic application/octet-stream without extension in URL or filename
+    expect(
+      isDownloadEligible(
+        {
+          url: "https://api.example.com/export?item=7",
+          mimeType: "application/octet-stream",
+          fromBrowserDownload: true,
+        },
+        DEFAULT_EXTENSION_SETTINGS
+      )
+    ).toBe(true);
+  });
+
+  it("defaults to automatic interception and migrates legacy ask default once", async () => {
+    expect(DEFAULT_EXTENSION_SETTINGS.interceptionMode).toBe("automatic");
+    adapter.storage["fluxdm_settings"] = { interceptionMode: "ask", autoInterceptEnabled: true };
+    const migrated = await loadSettings();
+    expect(migrated.interceptionMode).toBe("automatic");
+
+    await saveSettings({ interceptionMode: "ask" });
+    const explicit = await loadSettings();
+    expect(explicit.interceptionMode).toBe("ask");
+  });
+
+  it("auto-pairs with desktop automatically before checkConnection and add_download", async () => {
+    const reqLog: string[] = [];
+    adapter.nativeResponder = (req) => {
+      reqLog.push(req.type);
+      if (req.type === "ping") {
+        return {
+          version: "1.0",
+          request_id: req.request_id,
+          type: "ping",
+          ok: true,
+          data: { app_running: true, paired: false, auto_pair: true },
+        };
+      }
+      if (req.type === "pair_request" && (req.payload as { auto_pair?: boolean }).auto_pair) {
+        return {
+          version: "1.0",
+          request_id: req.request_id,
+          type: "pair_request",
+          ok: true,
+          data: { auth_token: "auto-tok-999", auto_paired: true },
+        };
+      }
+      if (req.type === "add_download" && req.auth_token === "auto-tok-999") {
+        return {
+          version: "1.0",
+          request_id: req.request_id,
+          type: "add_download",
+          ok: true,
+          data: { transfer_id: 12, download_id: 77, filename: "auto.zip", status: "queued" },
+        };
+      }
+      if (req.type === "get_status" && req.auth_token === "auto-tok-999") {
+        return {
+          version: "1.0",
+          request_id: req.request_id,
+          type: "get_status",
+          ok: true,
+          data: { statistics: { active: 1 }, recent: [] },
+        };
+      }
+      return {
+        version: "1.0",
+        request_id: req.request_id,
+        type: req.type,
+        ok: false,
+        data: {},
+        error: { code: "not_paired", message: "Not paired" },
+      };
+    };
+
+    // First-ever download click succeeds without manually pairing first
+    const dlRes = await handoffToDesktop({ url: "https://example.com/auto.zip" }, client);
+    expect(dlRes.accepted).toBe(true);
+    expect(reqLog).toEqual(["add_download", "ping", "pair_request", "add_download"]);
+
+    // Subsequent checkConnection uses fast 1-call get_status path
+    reqLog.length = 0;
+    const status = await client.checkConnection();
+    expect(status.state).toBe("connected");
+    expect(reqLog).toEqual(["get_status"]);
   });
 });

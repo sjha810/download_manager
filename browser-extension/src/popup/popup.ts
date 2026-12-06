@@ -15,10 +15,10 @@ import {
   TransferHistoryEntry,
 } from "../shared/types";
 
-const MODE_CYCLE: InterceptionMode[] = ["ask", "automatic", "manual"];
+const MODE_CYCLE: InterceptionMode[] = ["automatic", "ask", "manual"];
 let refreshTimer: number | null = null;
 let currentTheme: "dark" | "light" = "dark";
-let currentMode: InterceptionMode = "ask";
+let currentMode: InterceptionMode = "automatic";
 
 function el<T extends HTMLElement>(id: string): T {
   return document.getElementById(id) as T;

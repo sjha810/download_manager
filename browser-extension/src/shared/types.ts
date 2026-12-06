@@ -60,7 +60,10 @@ export interface ProtocolResponse<T = Record<string, unknown>> {
   };
 }
 
+export const CURRENT_SETTINGS_VERSION = 2;
+
 export interface ExtensionSettings {
+  settingsVersion?: number;
   interceptionMode: InterceptionMode;
   autoInterceptEnabled: boolean;
   extensionFilters: string[];
@@ -78,13 +81,14 @@ export interface ExtensionSettings {
 }
 
 export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
-  interceptionMode: "ask",
+  settingsVersion: CURRENT_SETTINGS_VERSION,
+  interceptionMode: "automatic",
   autoInterceptEnabled: true,
   extensionFilters: [
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".iso",
-    ".exe", ".msi", ".dmg", ".deb", ".apk",
-    ".pdf", ".doc", ".docx", ".xls", ".xlsx",
-    ".mp4", ".mkv", ".webm", ".mp3", ".flac", ".m4a",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".iso",
+    ".exe", ".msi", ".dmg", ".deb", ".apk", ".appimage", ".pkg",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".epub",
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".mp3", ".flac", ".m4a", ".wav", ".aac", ".ogg",
   ],
   excludedDomains: [],
   minFileSizeBytes: 0,

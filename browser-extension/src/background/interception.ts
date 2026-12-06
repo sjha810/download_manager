@@ -108,6 +108,7 @@ export async function handleBrowserDownloadCreated(
   downloadItem: {
     id: number;
     url: string;
+    finalUrl?: string;
     filename?: string;
     mime?: string;
     fileSize?: number;
@@ -116,7 +117,8 @@ export async function handleBrowserDownloadCreated(
   client: NativeClient = nativeClient
 ): Promise<"transferred" | "prompted" | "ignored" | "fallback"> {
   const api = getBrowserRuntime();
-  if (consumeBypassUrl(downloadItem.url)) {
+  const effectiveUrl = downloadItem.finalUrl || downloadItem.url;
+  if (consumeBypassUrl(effectiveUrl) || consumeBypassUrl(downloadItem.url)) {
     return "ignored";
   }
 
@@ -128,9 +130,11 @@ export async function handleBrowserDownloadCreated(
   if (
     !isDownloadEligible(
       {
-        url: downloadItem.url,
+        url: effectiveUrl,
         filename: downloadItem.filename,
         fileSize: downloadItem.fileSize,
+        mimeType: downloadItem.mime,
+        fromBrowserDownload: true,
       },
       settings
     )
@@ -147,8 +151,8 @@ export async function handleBrowserDownloadCreated(
     const prompts = await loadPendingPrompts();
     const prompt: PendingPromptDownload = {
       promptId: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      url: downloadItem.url,
-      filename: sanitizeSuggestedFilename(downloadItem.filename) ?? deriveName(downloadItem.url),
+      url: effectiveUrl,
+      filename: sanitizeSuggestedFilename(downloadItem.filename) ?? deriveName(effectiveUrl),
       mimeType: downloadItem.mime,
       fileSize: downloadItem.fileSize,
       referer: downloadItem.referrer,
@@ -163,6 +167,7 @@ export async function handleBrowserDownloadCreated(
         `Open FluxDM popup to send "${prompt.filename}" or keep in browser.`
       );
     }
+    await api.openPromptPopup?.();
     return "prompted";
   }
 
@@ -170,7 +175,7 @@ export async function handleBrowserDownloadCreated(
   // OR cancel first and restore browser download cleanly if desktop handoff fails.
   const result = await handoffToDesktop(
     {
-      url: downloadItem.url,
+      url: effectiveUrl,
       filename: downloadItem.filename,
       mimeType: downloadItem.mime,
       fileSize: downloadItem.fileSize,

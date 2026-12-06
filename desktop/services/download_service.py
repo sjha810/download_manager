@@ -90,6 +90,7 @@ from modules.xray import (
 from services.settings_service import SettingsService
 
 logger = logging.getLogger(__name__)
+_EXTRACT_URL_RE = re.compile(r"(?:https?|ftps?)://[^\s<>\"']+", flags=re.IGNORECASE)
 
 
 @dataclass(slots=True)
@@ -112,7 +113,7 @@ class DownloadService:
     ) -> None:
         self._db = db
         self._settings = settings_service
-        self._ui_events: queue.Queue[UiEvent] = queue.Queue(maxsize=2000)
+        self._ui_events: queue.Queue[UiEvent] = queue.Queue(maxsize=400)
 
         self._dl_repo = DownloadRepository(db)
         self._cat_repo = CategoryRepository(db)
@@ -151,6 +152,11 @@ class DownloadService:
         self._expected_checksums: dict[int, str] = {}
         self._auto_extract_ids: set[int] = set()
         self._post_pipeline_events: dict[int, threading.Event] = {}
+        self._popped_download_ids: set[int] = set()
+
+    def mark_popup_shown(self, download_id: int) -> None:
+        with self._lock:
+            self._popped_download_ids.add(download_id)
 
     @property
     def download_manager(self) -> DownloadManager:
@@ -354,6 +360,8 @@ class DownloadService:
                     entity.id, "completed", f"Decoded data: URI ({len(data_bytes)} bytes)."
                 )
             self._push_ui_event(UiEvent(kind="refresh", payload=entity.id))
+            if cfg.popup_on_download_start and eff_start:
+                self._push_ui_event(UiEvent(kind="status", payload="popup_window"))
             return entity
 
         entity = self._dl_repo.create(
@@ -648,6 +656,14 @@ class DownloadService:
         if delete_file:
             Path(dl.save_path).unlink(missing_ok=True)
         self._dl_repo.delete(download_id)
+        with self._lock:
+            self._expected_checksums.pop(download_id, None)
+            self._auto_extract_ids.discard(download_id)
+            self._popped_download_ids.discard(download_id)
+            self._notified_terminal = {
+                k for k in self._notified_terminal if k[0] != download_id
+            }
+        self._flight_recorder.clear_download(download_id)
         self._push_ui_event(UiEvent(kind="refresh", payload=download_id))
 
     def rename_download(self, download_id: int, new_filename: str) -> Path:
@@ -778,6 +794,8 @@ class DownloadService:
         category_id: int | None = None,
         video_only: bool = False,
         include_trashed: bool = False,
+        include_segments: bool = False,
+        limit: int | None = 500,
     ) -> list[DownloadEntity]:
         return self._dl_repo.list_all(
             status_filter=status_filter,
@@ -785,6 +803,8 @@ class DownloadService:
             category_id=category_id,
             video_only=video_only,
             include_trashed=include_trashed,
+            include_segments=include_segments,
+            limit=limit,
         )
 
     def get_download(self, download_id: int) -> DownloadEntity | None:
@@ -1087,10 +1107,10 @@ class DownloadService:
 
     @staticmethod
     def extract_urls_from_text(text: str) -> list[str]:
-        """Extract unique HTTP/HTTPS URLs from multi-line or mixed pasted text cleanly."""
+        """Extract unique HTTP/HTTPS/FTP/FTPS URLs from multi-line or mixed text cleanly."""
         seen: set[str] = set()
         results: list[str] = []
-        for match in re.finditer(r"https?://[^\s<>\"']+", text, flags=re.IGNORECASE):
+        for match in _EXTRACT_URL_RE.finditer(text):
             url = match.group(0).rstrip(".,;)]}")
             if url not in seen:
                 seen.add(url)
@@ -1167,11 +1187,22 @@ class DownloadService:
         )
         self._push_ui_event(UiEvent(kind="progress", payload=snapshot))
         cfg = self._settings.config
+        if snapshot.status == DownloadStatus.DOWNLOADING and cfg.popup_on_download_start:
+            should_pop = False
+            with self._lock:
+                if snapshot.download_id not in self._popped_download_ids:
+                    self._popped_download_ids.add(snapshot.download_id)
+                    should_pop = True
+            if should_pop:
+                self._push_ui_event(UiEvent(kind="status", payload="popup_window"))
         if snapshot.status in (DownloadStatus.COMPLETED, DownloadStatus.FAILED):
             key = (snapshot.download_id, snapshot.status.value)
             with self._lock:
+                self._popped_download_ids.discard(snapshot.download_id)
                 if key in self._notified_terminal:
                     return
+                if len(self._notified_terminal) > 500:
+                    self._notified_terminal.clear()
                 self._notified_terminal.add(key)
 
             dl = self._dl_repo.get(snapshot.download_id)

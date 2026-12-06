@@ -304,6 +304,7 @@ class SettingsDialog(tk.Toplevel):
             ("notify_on_fail", "Notify when a download fails"),
             ("notify_on_queue_complete", "Notify when a download queue finishes"),
             ("notify_on_scheduled", "Notify when a scheduled download starts"),
+            ("popup_on_download_start", "Pop up FluxDM window when a download starts"),
         )):
             var = tk.BooleanVar(value=bool(getattr(cfg, key)))
             self._vars[key] = var
@@ -312,7 +313,7 @@ class SettingsDialog(tk.Toplevel):
             )
 
         ttk.Label(tab, text="Action When All Queues Finish:").grid(
-            row=5, column=0, sticky="w", pady=(10, 4)
+            row=6, column=0, sticky="w", pady=(10, 4)
         )
         self._vars["on_queue_complete_action"] = tk.StringVar(
             value=cfg.on_queue_complete_action
@@ -323,7 +324,7 @@ class SettingsDialog(tk.Toplevel):
             values=["none", "notify", "exit", "sleep", "shutdown"],
             state="readonly",
             width=16,
-        ).grid(row=5, column=1, sticky="w", padx=8, pady=(10, 4))
+        ).grid(row=6, column=1, sticky="w", padx=8, pady=(10, 4))
 
     def _build_advanced_tab(self, nb: ttk.Notebook, cfg: AppConfig) -> None:
         tab = ttk.Frame(nb, padding=12)
@@ -356,8 +357,15 @@ class SettingsDialog(tk.Toplevel):
             variable=self._vars["enable_local_api_fallback"],
         ).grid(row=3, column=0, columnspan=3, sticky="w", pady=6)
 
+        self._vars["auto_pair_extensions"] = tk.BooleanVar(value=cfg.auto_pair_extensions)
+        ttk.Checkbutton(
+            tab,
+            text="Automatically pair installed browser extensions (zero-click pairing)",
+            variable=self._vars["auto_pair_extensions"],
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=4)
+
         tools = ttk.LabelFrame(tab, text="Database & Diagnostics", padding=10)
-        tools.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        tools.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(tools, text="Backup Database", command=self._backup_db).pack(
             side="left", padx=4
         )

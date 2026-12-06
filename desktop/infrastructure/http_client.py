@@ -123,6 +123,7 @@ def build_httpx_client(cfg: HttpClientConfig) -> httpx.Client:
     )
     return httpx.Client(
         timeout=timeout,
+        limits=httpx.Limits(max_keepalive_connections=4, max_connections=16),
         verify=cfg.verify_ssl,
         proxy=cfg.proxy_url or None,
         follow_redirects=False,

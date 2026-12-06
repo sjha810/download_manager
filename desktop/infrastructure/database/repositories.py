@@ -52,7 +52,7 @@ def _segment_to_entity(seg: DownloadSegment) -> DownloadSegmentEntity:
     )
 
 
-def _download_to_entity(model: Download) -> DownloadEntity:
+def _download_to_entity(model: Download, *, include_segments: bool = True) -> DownloadEntity:
     return DownloadEntity(
         id=model.id,
         url=model.url,
@@ -81,7 +81,7 @@ def _download_to_entity(model: Download) -> DownloadEntity:
         bandwidth_limit_kbps=model.bandwidth_limit_kbps,
         retry_count=model.retry_count,
         is_video=model.is_video,
-        segments=[_segment_to_entity(s) for s in model.segments],
+        segments=([_segment_to_entity(s) for s in model.segments] if include_segments else []),
     )
 
 
@@ -146,11 +146,14 @@ class DownloadRepository:
         category_id: int | None = None,
         video_only: bool = False,
         include_trashed: bool = False,
+        include_segments: bool = True,
+        limit: int | None = None,
     ) -> list[DownloadEntity]:
         with self._db.session() as session:
-            stmt = select(Download).options(
-                selectinload(Download.category), selectinload(Download.segments)
-            )
+            opts = [selectinload(Download.category)]
+            if include_segments:
+                opts.append(selectinload(Download.segments))
+            stmt = select(Download).options(*opts)
             if status_filter is not None:
                 stmt = stmt.where(Download.status == status_filter.value)
             elif not include_trashed:
@@ -168,8 +171,10 @@ class DownloadRepository:
                     (Download.filename.ilike(like)) | (Download.url.ilike(like))
                 )
             stmt = stmt.order_by(Download.created_at.desc(), Download.id.desc())
+            if limit is not None and limit > 0:
+                stmt = stmt.limit(limit)
             rows = session.execute(stmt).scalars().all()
-            return [_download_to_entity(r) for r in rows]
+            return [_download_to_entity(r, include_segments=include_segments) for r in rows]
 
     def update_fields(self, download_id: int, **fields: Any) -> None:
         if "status" in fields and isinstance(fields["status"], DownloadStatus):
@@ -271,6 +276,15 @@ class DownloadRepository:
                 + counts.get(DownloadStatus.RETRYING.value, 0)
                 + counts.get(DownloadStatus.MERGING.value, 0)
             )
+            video_count = int(
+                session.execute(
+                    select(func.count(Download.id)).where(
+                        Download.is_video.is_(True),
+                        Download.status != DownloadStatus.TRASHED.value,
+                    )
+                ).scalar()
+                or 0
+            )
             return {
                 "total": total_non_trashed,
                 "active": active_count,
@@ -279,6 +293,7 @@ class DownloadRepository:
                 "paused": counts.get(DownloadStatus.PAUSED.value, 0),
                 "failed": counts.get(DownloadStatus.FAILED.value, 0),
                 "scheduled": counts.get(DownloadStatus.SCHEDULED.value, 0),
+                "videos": video_count,
                 "trashed": counts.get(DownloadStatus.TRASHED.value, 0),
                 "total_downloaded_bytes": total_downloaded,
             }

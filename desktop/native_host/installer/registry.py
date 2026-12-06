@@ -236,3 +236,55 @@ def unregister_native_messaging_host(
 
         with contextlib.suppress(FileNotFoundError):
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _WINDOWS_REG_KEYS[key])
+
+
+def auto_register_installed_browsers(
+    manifests_dir: Path,
+    *,
+    write_registry: bool = True,
+) -> list[str]:
+    """Refresh installed browsers' Native Messaging manifests while keeping origins."""
+    updated: list[str] = []
+    expected_cmd = str(build_host_launcher(manifests_dir))
+
+    for browser in detect_supported_browsers(manifests_dir):
+        if not browser.installed:
+            continue
+
+        manifest_file = manifests_dir / f"{NATIVE_HOST_NAME}.{browser.browser_name}.json"
+        existing_ids: list[str] = []
+        existing_ff_id = DEFAULT_FIREFOX_EXTENSION_ID
+        needs_update = not browser.manifest_registered or not manifest_file.exists()
+
+        if manifest_file.exists():
+            try:
+                raw = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, dict):
+                    curr_path = str(raw.get("path") or "")
+                    if not curr_path or not Path(curr_path).exists() or curr_path != expected_cmd:
+                        needs_update = True
+                    origins = raw.get("allowed_origins")
+                    if isinstance(origins, list):
+                        for origin in origins:
+                            s = str(origin).strip()
+                            if s.startswith("chrome-extension://"):
+                                ext_id = s.removeprefix("chrome-extension://").rstrip("/")
+                                if ext_id and ext_id != "a" * 32:
+                                    existing_ids.append(ext_id)
+                    ff_exts = raw.get("allowed_extensions")
+                    if isinstance(ff_exts, list) and ff_exts:
+                        existing_ff_id = str(ff_exts[0]).strip() or DEFAULT_FIREFOX_EXTENSION_ID
+            except Exception:
+                needs_update = True
+
+        if needs_update:
+            register_native_messaging_host(
+                browser.browser_name,
+                manifests_dir,
+                chromium_extension_ids=existing_ids or None,
+                firefox_extension_id=existing_ff_id,
+                write_registry=write_registry,
+            )
+            updated.append(browser.browser_name)
+
+    return updated
